@@ -4,7 +4,6 @@ An OAuth 2.1 authorization server for [Blood](https://github.com/anomalyco/blood
 
 ```sh
 blood pkg add github:ericfode/blood-oauth@<full commit> --path pkg/oauth
-blood pkg add github:ericfode/blood-oauth@<full commit> --path pkg/oauth_http
 ```
 
 There are no tags. Pin a commit of `main`.
@@ -40,7 +39,21 @@ let reply = server.handle(oauth.Request { method, path, query, authorization, bo
 | `oauth_http.fresh()` | the clock and 32 random bytes |
 | `oauth_http.authorize(server, query)` | `server.authorize`, and it fetches the client's metadata document when one is needed |
 
-Provide `http.ClientFetch(http.ClientFetchConfig.default())` for the fetch. It follows no redirects and refuses plain HTTP and private addresses. `oauth_example` is a complete server that approves everybody, for tests only.
+Provide `http.ClientFetch(http.ClientFetchConfig.default())` for the fetch. It follows no redirects and refuses plain HTTP and private addresses. `oauth_http` needs these lines in the package that uses it, because `http` reaches the network:
+
+```blood
+deps: [
+    Dep { name: "oauth_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Git { url: "https://github.com/ericfode/blood-oauth.git", rev: "<full commit>", path: "pkg/oauth_http" } }
+]
+grants: [
+    Grant { via: ["oauth_http", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["oauth_http", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["oauth_http", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["oauth_http", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+`oauth_example` is a complete server that approves everybody, for tests only.
 
 ## What the caller does
 
