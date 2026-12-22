@@ -57,7 +57,7 @@ grants: [
 
 ## What the caller does
 
-- **Storage.** Implement the seven operations of `oauth.Store`. `replace_grant` must compare the version and write in one step. `Client` and `Grant` encode to JSON, and secrets are stored only as SHA-256 hashes. `oauth.Store.Memory` is for tests. Call `forget` now and then.
+- **Storage.** Implement the seven operations of `oauth.Store`. `replace_grant` must compare the version and write in one step. Several workers may call the store at once. `Client` and `Grant` encode to JSON, and secrets are stored only as SHA-256 hashes. `oauth.Store.Memory` is for tests. Call `forget` now and then.
 - **Consent page.** Sign the person in, protect the form against forged requests, and show `client_name` and `redirect_host`. Warn when `only_this_computer` is true. Put `ask.fields` in the form and call `authorize` on them again before `approve`.
 - **Failures.** On `StoreError`, log it and send `oauth.unavailable()`.
 - **HTTPS** in front of every address.

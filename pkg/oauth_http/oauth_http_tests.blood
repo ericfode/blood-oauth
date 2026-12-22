@@ -74,3 +74,14 @@ priv fn matcher() -> http.StubMatch { http.StubMatch.Exact { path: "/oauth.json"
 priv fn answering(status: u16, body: str) -> http.ClientStubConfig {
     http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, matcher(), status, body))
 }
+
+priv layer Desk: http.WorkerHandler needs { oauth.Store } {
+    fn handle(meta: http.RequestMeta, mut _r: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let found = try { oauth.Store.grant("grant ${meta.route_id}")? is .Some(_) } catch { oauth.StoreError { .. } => return .Reply(http.Response.status(503)) }
+        .Reply(http.Response.status(if found { 200 } else { 404 }))
+    }
+}
+
+test "every worker can use one store" {
+    provide { oauth.Store.Memory, Desk } { assert oauth.store_faults("a")? == [] }
+}

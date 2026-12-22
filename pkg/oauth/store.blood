@@ -9,7 +9,7 @@ pub struct Room {
     pub made_after_s: u64 = 0
 }
 
-pub service Store {
+pub shareable service Store {
     fn client(id: str) -> Option<Client> fails { StoreError }
     fn save_client(move client: Client, room: Room) fails { StoreError }
     fn approve_client(id: str) fails { StoreError }
