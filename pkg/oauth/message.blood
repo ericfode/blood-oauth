@@ -1,0 +1,149 @@
+namespace oauth
+
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub query: str = ""
+    pub authorization: Option<str> = .None
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Code {
+    InvalidRequest
+    InvalidClient
+    InvalidGrant
+    InvalidScope
+    InvalidTarget
+    InvalidToken
+    InvalidRedirectUri
+    InvalidClientMetadata
+    InsufficientScope
+    AccessDenied
+    UnsupportedGrantType
+    UnsupportedResponseType
+    TemporarilyUnavailable
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Problem {
+    pub code: Code
+    pub why: str
+}
+
+pub struct Params { priv fields: Vec<(str, str)> }
+
+pub const MAX_BODY: u64 = 20_000
+
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    for (key, value) in r.headers {
+        if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .InvalidRequest => "invalid_request",
+        .InvalidClient => "invalid_client",
+        .InvalidGrant => "invalid_grant",
+        .InvalidScope => "invalid_scope",
+        .InvalidTarget => "invalid_target",
+        .InvalidToken => "invalid_token",
+        .InvalidRedirectUri => "invalid_redirect_uri",
+        .InvalidClientMetadata => "invalid_client_metadata",
+        .InsufficientScope => "insufficient_scope",
+        .AccessDenied => "access_denied",
+        .UnsupportedGrantType => "unsupported_grant_type",
+        .UnsupportedResponseType => "unsupported_response_type",
+        .TemporarilyUnavailable => "temporarily_unavailable",
+    }
+}
+
+pub fn Problem.new(code: Code, why: str) -> Problem { Problem { code, why: why.clone() } }
+
+pub fn Problem.reply(p: Problem) -> Reply {
+    let status: u16 = match p.code {
+        .InvalidClient | .InvalidToken => 401,
+        .InsufficientScope | .AccessDenied => 403,
+        .TemporarilyUnavailable => 503,
+        _ => 400,
+    }
+    let body = std.json.object()
+    body.push("error", .Str(p.code.name()))
+    body.push("error_description", .Str(p.why.clone()))
+    json_reply(status, body.finish())
+}
+
+pub fn unavailable() -> Reply {
+    Problem.new(.TemporarilyUnavailable, "the authorization server cannot reach its storage").reply()
+}
+
+pub fn Params.parse(text: str) -> Params fails { Problem } {
+    if text.len() > MAX_BODY { fail Problem.new(.InvalidRequest, "the parameters are too long") }
+    let fields: Vec<(str, str)> = []
+    let at: u64 = 0
+    loop {
+        let next = try { Option.Some(std.url.next_param(text, mut at)?) } catch {
+            NotFound {} => .None,
+            std.Malformed { .. } => fail Problem.new(.InvalidRequest, "the parameters are not form encoded"),
+        }
+        let .Some(param) = next else { break }
+        if param.value.len() > 0 { fields.push((param.key.clone(), param.value.clone())) }
+    }
+    for i in 0..fields.len() {
+        if fields[i].0 == "resource" { continue }
+        for j in 0..i {
+            if fields[i].0 == fields[j].0 { fail Problem.new(.InvalidRequest, "a parameter is repeated") }
+        }
+    }
+    Params { fields }
+}
+
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    for (key, value) in p.fields {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn Params.all(p: Params, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in p.fields {
+        if key == name { out.push(value.clone()) }
+    }
+    out
+}
+
+priv fn json_reply(status: u16, body: std.json.Value) -> Reply {
+    Reply {
+        status
+        headers: [
+            ("Content-Type", "application/json"),
+            ("Cache-Control", "no-store"),
+            ("Access-Control-Allow-Origin", "*"),
+        ]
+        body: body.encode()
+    }
+}
+
+priv fn redirect_reply(location: str) -> Reply {
+    Reply {
+        status: 303
+        headers: [("Location", location.clone()), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer")]
+    }
+}
+
+priv fn json_words(words: [str]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for word in words { items.push(.Str(word.clone())) }
+    .List(items)
+}

@@ -1,0 +1,297 @@
+namespace oauth
+
+@derive(Eq, Show)
+pub struct Fresh {
+    pub now_s: u64
+    priv seed: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lifetimes {
+    pub code_s: u64 = 300
+    pub access_s: u64 = 3_600
+    pub refresh_s: u64 = 2_592_000
+    pub retry_s: u64 = 60
+    pub unapproved_client_s: u64 = 86_400
+    pub document_s: u64 = 3_600
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct Grant {
+    pub id: str
+    pub version: u64
+    pub client: str
+    pub client_name: str
+    pub subject: str
+    pub resource: str
+    pub scopes: Vec<str>
+    pub made_s: u64
+    pub forget_s: u64
+    pub stage: Stage
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub enum Stage {
+    Offered { code_hash: str, until_s: u64, redirect: str, redirect_named: bool, challenge: str }
+    Active {
+        code_hash: str
+        family_hash: str
+        access_hash: str
+        access_until_s: u64
+        access_scopes: Vec<str>
+        refresh_hash: str
+        refresh_until_s: u64
+        previous_hash: Option<str>
+        rotated_s: u64
+    }
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Tokens {
+    pub access: str
+    pub refresh: str
+    pub expires_in_s: u64
+    pub scopes: Vec<str>
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub enum Attempt {
+    Redeem { client: str, code: str, redirect: Option<str>, verifier: str }
+    Refresh { client: str, token: str, scopes: Option<Vec<str>> }
+    Revoke { client: str, token: str }
+}
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Issue { grant: Grant, tokens: Tokens }
+    Revoke { refusal: Option<Problem> }
+    Refuse { problem: Problem }
+}
+
+@derive(Eq, Show)
+pub struct Access {
+    pub grant: str
+    pub client: str
+    pub client_name: str
+    pub subject: str
+    pub scopes: Vec<str>
+    pub until_s: u64
+}
+
+pub struct Offer {
+    pub client: Client
+    pub subject: str
+    pub resource: str
+    pub scopes: Vec<str>
+    pub redirect: str
+    pub redirect_named: bool
+    pub challenge: str
+}
+
+pub fn Fresh.new(now_s: u64, seed: [u8; 32]) -> Fresh {
+    let kept: Vec<u8> = []
+    for b in seed { kept.push(b) }
+    Fresh { now_s, seed: kept }
+}
+
+pub fn Grant.offer(o: Offer, fresh: Fresh, life: Lifetimes) -> (Grant, str) {
+    let id = fresh_id(fresh, "grant")
+    let code = "oac_$id.${fresh_secret(fresh, "code")}"
+    let until_s = fresh.now_s + life.code_s
+    let grant = Grant {
+        id
+        version: 1
+        client: o.client.id.clone()
+        client_name: o.client.name.clone()
+        subject: o.subject.clone()
+        resource: o.resource.clone()
+        scopes: o.scopes.clone()
+        made_s: fresh.now_s
+        forget_s: until_s
+        stage: .Offered {
+            code_hash: digest(code)
+            until_s
+            redirect: o.redirect.clone()
+            redirect_named: o.redirect_named
+            challenge: o.challenge.clone()
+        }
+    }
+    (grant, code)
+}
+
+pub fn Attempt.grant_id(a: Attempt) -> Option<str> {
+    match a {
+        .Redeem { code, .. } => grant_of(code, "oac_"),
+        .Refresh { token, .. } => grant_of(token, "ort_"),
+        .Revoke { token, .. } => {
+            if token.starts_with("oat_") { grant_of(token, "oat_") } else { grant_of(token, "ort_") }
+        },
+    }
+}
+
+pub fn Attempt.unknown(a: Attempt) -> Problem {
+    match a {
+        .Redeem { .. } => Problem.new(.InvalidGrant, "the authorization code is unknown, expired or already used"),
+        .Refresh { .. } => Problem.new(.InvalidGrant, "the refresh token is unknown, expired or revoked"),
+        .Revoke { .. } => Problem.new(.InvalidGrant, "the token is unknown"),
+    }
+}
+
+pub fn Grant.decide(g: Grant, attempt: Attempt, fresh: Fresh, life: Lifetimes) -> Verdict {
+    match attempt {
+        .Redeem { client, code, redirect, verifier } => redeem(g, attempt, client, code, redirect, verifier, fresh, life),
+        .Refresh { client, token, scopes } => rotate(g, attempt, client, token, scopes, fresh, life),
+        .Revoke { client, token } => {
+            if !carries(g, token) { return .Refuse(attempt.unknown()) }
+            if g.client != client { return .Refuse(Problem.new(.InvalidGrant, "the token belongs to another client")) }
+            .Revoke(.None)
+        },
+    }
+}
+
+pub fn Grant.admit(g: Grant, token: str, resource: str, now_s: u64) -> Option<Access> {
+    let .Active { access_hash, access_until_s, access_scopes, .. } = g.stage else { return .None }
+    if !same(access_hash, digest(token)) || access_until_s <= now_s || g.resource != resource { return .None }
+    .Some(Access {
+        grant: g.id.clone()
+        client: g.client.clone()
+        client_name: g.client_name.clone()
+        subject: g.subject.clone()
+        scopes: access_scopes.clone()
+        until_s: access_until_s
+    })
+}
+
+pub fn grant_of(token: str, prefix: str) -> Option<str> {
+    if token.len() > 200 || !token.starts_with(prefix) { return .None }
+    let rest: str = token[prefix.len()..]
+    let end = rest.find(".") ?? 0
+    if end == 0 { return .None }
+    .Some(rest[..end].clone())
+}
+
+pub fn challenge_of(verifier: str) -> Option<str> {
+    if verifier.len() < 43 || verifier.len() > 128 { return .None }
+    for i in 0..verifier.len() {
+        let b = verifier.byte(i)
+        if !(is_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~') { return .None }
+    }
+    .Some(digest(verifier))
+}
+
+pub fn is_challenge(text: str) -> bool {
+    if text.len() != 43 { return false }
+    for i in 0..43 {
+        let b = text.byte(i)
+        if !(is_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn redeem(g: Grant, attempt: Attempt, client: str, code: str, redirect: Option<str>, verifier: str, fresh: Fresh, life: Lifetimes) -> Verdict {
+    match g.stage {
+        .Active { code_hash, .. } => {
+            if !same(code_hash, digest(code)) { return .Refuse(attempt.unknown()) }
+            .Revoke(.Some(attempt.unknown()))
+        },
+        .Offered { code_hash, until_s, redirect: sent_to, redirect_named, challenge } => {
+            if !same(code_hash, digest(code)) || until_s <= fresh.now_s { return .Refuse(attempt.unknown()) }
+            if g.client != client { return burned("the authorization code belongs to another client") }
+            let redirect_fits = match redirect {
+                .Some(given) => given == sent_to,
+                .None => !redirect_named,
+            }
+            if !redirect_fits { return burned("redirect_uri is not the one the code was sent to") }
+            let .Some(computed) = challenge_of(verifier) else { return burned("code_verifier is not a usable PKCE verifier") }
+            if !same(challenge, computed) { return burned("code_verifier does not match the code challenge") }
+            let family = fresh_secret(fresh, "family")
+            issue(g, code_hash, family, .None, g.scopes, fresh, life)
+        },
+    }
+}
+
+priv fn rotate(g: Grant, attempt: Attempt, client: str, token: str, scopes: Option<Vec<str>>, fresh: Fresh, life: Lifetimes) -> Verdict {
+    let .Active { code_hash, family_hash, refresh_hash, refresh_until_s, previous_hash, rotated_s, .. } = g.stage else {
+        return .Refuse(attempt.unknown())
+    }
+    let .Some(family) = family_of(token) else { return .Refuse(attempt.unknown()) }
+    if !same(family_hash, digest(family)) { return .Refuse(attempt.unknown()) }
+    let hash = digest(token)
+    if !same(refresh_hash, hash) {
+        if previous_hash is .Some(previous) && same(previous, hash) && fresh.now_s <= rotated_s + life.retry_s {
+            return .Refuse(Problem.new(.InvalidGrant, "the refresh token was just replaced; use the newest one"))
+        }
+        return burned("an old refresh token was used again, so the grant is revoked")
+    }
+    if g.client != client { return burned("the refresh token belongs to another client") }
+    if refresh_until_s <= fresh.now_s { return .Revoke(.Some(attempt.unknown())) }
+    let wanted = match scopes { .Some(asked) => asked.clone(), .None => g.scopes.clone() }
+    if !covers(g.scopes, wanted) { return .Refuse(Problem.new(.InvalidScope, "the scope is wider than the grant")) }
+    issue(g, code_hash, family, .Some(hash), wanted, fresh, life)
+}
+
+priv fn issue(g: Grant, code_hash: str, family: str, previous_hash: Option<str>, scopes: Vec<str>, fresh: Fresh, life: Lifetimes) -> Verdict {
+    let access = "oat_${g.id}.${fresh_secret(fresh, "access")}"
+    let refresh = "ort_${g.id}.$family.${fresh_secret(fresh, "refresh")}"
+    let refresh_until_s = fresh.now_s + life.refresh_s
+    let next = g.clone()
+    next.version = g.version + 1
+    next.forget_s = refresh_until_s
+    next.stage = .Active {
+        code_hash: code_hash.clone()
+        family_hash: digest(family)
+        access_hash: digest(access)
+        access_until_s: fresh.now_s + life.access_s
+        access_scopes: scopes.clone()
+        refresh_hash: digest(refresh)
+        refresh_until_s
+        previous_hash: previous_hash.clone()
+        rotated_s: fresh.now_s
+    }
+    .Issue { grant: next, tokens: Tokens { access, refresh, expires_in_s: life.access_s, scopes: scopes.clone() } }
+}
+
+priv fn burned(why: str) -> Verdict { .Revoke(.Some(Problem.new(.InvalidGrant, why))) }
+
+priv fn carries(g: Grant, token: str) -> bool {
+    let .Active { family_hash, access_hash, .. } = g.stage else { return false }
+    if token.starts_with("oat_") { return same(access_hash, digest(token)) }
+    match family_of(token) {
+        .Some(family) => same(family_hash, digest(family)),
+        .None => false,
+    }
+}
+
+priv fn family_of(token: str) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[1].is_empty() { return .None }
+    .Some(parts[1].clone())
+}
+
+pub fn covers(have: [str], want: [str]) -> bool {
+    for w in want {
+        let found = false
+        for h in have { if h == w { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn fresh_secret(f: Fresh, label: str) -> str {
+    let mac = std.crypto.hmac_sha256(f.seed, label)
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+priv fn fresh_id(f: Fresh, label: str) -> str {
+    let mac = std.crypto.hmac_sha256(f.seed, label)
+    std.enc.base64_str(mac[0..16], .UrlNoPad)
+}
+
+priv fn digest(text: str) -> str {
+    let hash = std.crypto.sha256(text)
+    std.enc.base64_str(hash, .UrlNoPad)
+}
+
+priv fn same(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }

@@ -1,0 +1,102 @@
+namespace oauth
+
+@derive(Eq, Show)
+pub struct StoreError { pub why: str }
+
+@derive(Copy, Eq, Show)
+pub struct Room {
+    pub unapproved: u64 = 200
+    pub made_after_s: u64 = 0
+}
+
+pub service Store {
+    fn client(id: str) -> Option<Client> fails { StoreError }
+    fn save_client(move client: Client, room: Room) fails { StoreError }
+    fn approve_client(id: str) fails { StoreError }
+    fn grant(id: str) -> Option<Grant> fails { StoreError }
+    fn add_grant(move grant: Grant) -> bool fails { StoreError }
+    fn replace_grant(id: str, version: u64, move next: Option<Grant>) -> bool fails { StoreError }
+    fn forget(now_s: u64) -> u64 fails { StoreError }
+}
+
+pub struct Shelf {
+    priv clients: Vec<Client>
+    priv grants: Vec<Grant>
+}
+
+pub fn Shelf.new() -> Shelf { Shelf { clients: [], grants: [] } }
+
+pub fn Shelf.client(s: Shelf, id: str) -> Option<Client> {
+    for c in s.clients { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn Shelf.save_client(mut s: Shelf, move client: Client, room: Room) {
+    let approved = client.approved
+    for c in s.clients { if c.id == client.id && c.approved { approved = true } }
+    client.approved = approved
+    let id = client.id.clone()
+    s.clients.retain { c => c.id != id }
+    s.clients.retain { c => c.approved || c.made_s > room.made_after_s }
+    s.clients.push(client)
+    let waiting: u64 = 0
+    for c in s.clients { if !c.approved { waiting += 1 } }
+    while waiting > room.unapproved && waiting > 1 {
+        let oldest: Option<Client> = .None
+        for c in s.clients {
+            if c.approved || c.id == id { continue }
+            if oldest is .Some(kept) && kept.made_s <= c.made_s { continue }
+            oldest = .Some(c.clone())
+        }
+        let .Some(gone) = oldest else { return }
+        s.clients.retain { c => c.id != gone.id }
+        waiting -= 1
+    }
+}
+
+pub fn Shelf.approve_client(mut s: Shelf, id: str) {
+    for c in mut s.clients { if c.id == id { c.approved = true } }
+}
+
+pub fn Shelf.grant(s: Shelf, id: str) -> Option<Grant> {
+    for g in s.grants { if g.id == id { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn Shelf.add_grant(mut s: Shelf, move grant: Grant) -> bool {
+    if s.grant(grant.id) is .Some(_) { return false }
+    s.grants.push(grant)
+    true
+}
+
+pub fn Shelf.replace_grant(mut s: Shelf, id: str, version: u64, move next: Option<Grant>) -> bool {
+    let before = s.grants.len()
+    s.grants.retain { g => g.id != id || g.version != version }
+    if s.grants.len() == before { return false }
+    match move next {
+        .Some(g) => s.grants.push(g),
+        .None => {},
+    }
+    true
+}
+
+pub fn Shelf.forget(mut s: Shelf, now_s: u64) -> u64 {
+    let before = s.grants.len()
+    s.grants.retain { g => g.forget_s > now_s }
+    before - s.grants.len()
+}
+
+pub layer Store.Memory: Store {
+    let shelf: Shared<Mutex<Shelf>> = Shared.new_mutex<Shelf>(Shelf.new())
+    fn client(id: str) -> Option<Client> { shelf.with_mutex { mut s => s.client(id) } }
+    fn save_client(move client: Client, room: Room) {
+        shelf.with_mutex { mut s => s.save_client(client.clone(), room) }
+    }
+    fn approve_client(id: str) { shelf.with_mutex { mut s => s.approve_client(id) } }
+    fn grant(id: str) -> Option<Grant> { shelf.with_mutex { mut s => s.grant(id) } }
+    fn add_grant(move grant: Grant) -> bool { shelf.with_mutex { mut s => s.add_grant(grant.clone()) } }
+    fn replace_grant(id: str, version: u64, move next: Option<Grant>) -> bool {
+        shelf.with_mutex { mut s => s.replace_grant(id, version, next.clone()) }
+    }
+    fn forget(now_s: u64) -> u64 { shelf.with_mutex { mut s => s.forget(now_s) } }
+}

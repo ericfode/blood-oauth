@@ -1,0 +1,414 @@
+namespace oauth
+
+pub struct Server {
+    pub issuer: str
+    pub resource: str
+    pub name: str
+    pub scopes: Vec<str>
+    pub default_scopes: Vec<str>
+    pub authorize_path: str = "/authorize"
+    pub token_path: str = "/token"
+    pub register_path: str = "/register"
+    pub revoke_path: str = "/revoke"
+    pub registration: bool = true
+    pub documents: bool = true
+    pub unapproved_clients: u64 = 200
+    pub life: Lifetimes = Lifetimes {}
+}
+
+pub struct Ask {
+    pub client_name: str
+    pub client_id: str
+    pub redirect_host: str
+    pub only_this_computer: bool
+    pub scopes: Vec<str>
+    pub fields: Vec<(str, str)>
+    priv client: Client
+    priv redirect: str
+    priv redirect_named: bool
+    priv state: str
+    priv challenge: str
+}
+
+pub enum AuthorizeStep {
+    Consent { ask: Ask }
+    Fetch { document: str }
+    Show { problem: Problem }
+    Return { reply: Reply }
+}
+
+pub enum Admission {
+    Admitted { access: Access }
+    Refused { reply: Reply }
+}
+
+priv const ATTEMPTS: u64 = 8
+
+pub fn Server.handle(s: Server, r: Request, fresh: Fresh) -> Option<Reply> needs { Store } fails { StoreError } {
+    if r.path == s.resource_metadata_path() || r.path == "/.well-known/oauth-protected-resource" {
+        return .Some(only(r, "GET", s.resource_metadata()))
+    }
+    if r.path == s.metadata_path() { return .Some(only(r, "GET", s.metadata())) }
+    let registers = s.registration && r.path == s.register_path
+    if !registers && r.path != s.token_path && r.path != s.revoke_path { return .None }
+    if r.method != "POST" { return .Some(only(r, "POST", Reply { status: 405 })) }
+    if registers { return .Some(s.register(r.body, fresh)?) }
+    if r.path == s.token_path { return .Some(s.token(r, fresh)?) }
+    .Some(s.revoke(r, fresh)?)
+}
+
+pub fn Server.metadata_path(s: Server) -> str { well_known("oauth-authorization-server", s.issuer) }
+
+pub fn Server.resource_metadata_path(s: Server) -> str { well_known("oauth-protected-resource", s.resource) }
+
+pub fn Server.resource_metadata(s: Server) -> Reply {
+    let body = std.json.object()
+    body.push("resource", .Str(s.resource.clone()))
+    body.push("authorization_servers", json_words([s.issuer.clone()]))
+    body.push("scopes_supported", json_words(s.scopes))
+    body.push("bearer_methods_supported", json_words(["header"]))
+    body.push("resource_name", .Str(s.name.clone()))
+    json_reply(200, body.finish())
+}
+
+pub fn Server.metadata(s: Server) -> Reply {
+    let methods: Vec<str> = ["none", "client_secret_basic", "client_secret_post"]
+    let body = std.json.object()
+    body.push("issuer", .Str(s.issuer.clone()))
+    body.push("authorization_endpoint", .Str(s.endpoint(s.authorize_path)))
+    body.push("token_endpoint", .Str(s.endpoint(s.token_path)))
+    if s.registration { body.push("registration_endpoint", .Str(s.endpoint(s.register_path))) }
+    body.push("revocation_endpoint", .Str(s.endpoint(s.revoke_path)))
+    body.push("response_types_supported", json_words(["code"]))
+    body.push("response_modes_supported", json_words(["query"]))
+    body.push("grant_types_supported", json_words(["authorization_code", "refresh_token"]))
+    body.push("code_challenge_methods_supported", json_words(["S256"]))
+    body.push("token_endpoint_auth_methods_supported", json_words(methods))
+    body.push("revocation_endpoint_auth_methods_supported", json_words(methods))
+    body.push("scopes_supported", json_words(s.scopes))
+    body.push("authorization_response_iss_parameter_supported", .Bool(true))
+    body.push("client_id_metadata_document_supported", .Bool(s.documents))
+    json_reply(200, body.finish())
+}
+
+pub fn Server.register(s: Server, body: str, fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
+    let made = try { Client.register(body, fresh)? } catch { Problem { code, why } => return Problem.new(code, why).reply() }
+    Store.save_client(made.client.clone(), s.room(fresh.now_s))?
+    Client.reply(made)
+}
+
+pub fn Server.learn(s: Server, document: str, body: str, max_age_s: Option<u64>, now_s: u64) -> Option<Problem> needs { Store } fails { StoreError } {
+    if !s.documents { return .Some(Problem.new(.InvalidClient, "client metadata documents are turned off")) }
+    let keep_s = std.num.clamp(max_age_s ?? s.life.document_s, 60, s.life.document_s)
+    let client = try { Client.from_document(document, body, now_s, now_s + keep_s)? } catch {
+        Problem { code, why } => return .Some(Problem.new(code, why)),
+    }
+    Store.save_client(client.clone(), s.room(now_s))?
+    .None
+}
+
+pub fn Server.authorize(s: Server, query: str, now_s: u64) -> AuthorizeStep needs { Store } fails { StoreError } {
+    let params = try { Params.parse(query)? } catch { Problem { code, why } => return .Show(Problem.new(code, why)) }
+    let id = params.get("client_id") ?? ""
+    let found = Store.client(id)?
+    if s.documents && Client.is_document_id(id) {
+        let stale = match found { .Some(c) => c.is_stale(now_s), .None => true }
+        if stale { return .Fetch(id) }
+    }
+    let .Some(client) = found else { return .Show(Problem.new(.InvalidClient, "this client is not registered")) }
+    let given = params.get("redirect_uri")
+    let .Some(redirect) = client.redirect(given) else {
+        return .Show(Problem.new(.InvalidRedirectUri, "this redirect address is not registered for the client"))
+    }
+    let state = params.get("state") ?? ""
+    if (params.get("response_type") ?? "") != "code" {
+        return .Return(s.send_back(redirect, state, Problem.new(.UnsupportedResponseType, "response_type must be code")))
+    }
+    let challenge = params.get("code_challenge") ?? ""
+    if (params.get("code_challenge_method") ?? "") != "S256" || !is_challenge(challenge) {
+        return .Return(s.send_back(redirect, state, Problem.new(.InvalidRequest, "a PKCE code_challenge with method S256 is required")))
+    }
+    if !s.is_target(params) {
+        return .Return(s.send_back(redirect, state, Problem.new(.InvalidTarget, "the resource must be ${s.resource}")))
+    }
+    let scopes = words(params.get("scope") ?? "")
+    if scopes.is_empty() { scopes = s.default_scopes.clone() }
+    if !covers(s.scopes, scopes) {
+        return .Return(s.send_back(redirect, state, Problem.new(.InvalidScope, "the supported scopes are ${std.text.join(s.scopes, " ")}")))
+    }
+    let local = true
+    for uri in client.redirects {
+        if host_of(uri) is .Some(host) && is_loopback(host) { continue }
+        local = false
+    }
+    .Consent(Ask {
+        client_name: client.name.clone()
+        client_id: id
+        redirect_host: host_of(redirect) ?? redirect.clone()
+        only_this_computer: local
+        scopes
+        fields: params.fields.clone()
+        client: client.clone()
+        redirect
+        redirect_named: given.is_some()
+        state
+        challenge
+    })
+}
+
+pub fn Server.approve(s: Server, ask: Ask, subject: str, scopes: [str], fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
+    let granted: Vec<str> = []
+    for scope in ask.scopes { if covers(scopes, [scope.clone()]) { granted.push(scope.clone()) } }
+    if granted.is_empty() { return s.deny(ask) }
+    let offer = Offer {
+        client: ask.client.clone()
+        subject: subject.clone()
+        resource: s.resource.clone()
+        scopes: granted
+        redirect: ask.redirect.clone()
+        redirect_named: ask.redirect_named
+        challenge: ask.challenge.clone()
+    }
+    let (grant, code) = Grant.offer(offer, fresh, s.life)
+    if !Store.add_grant(grant.clone())? { fail StoreError { why: "a grant with a fresh id already exists" } }
+    Store.approve_client(ask.client_id)?
+    redirect_reply(s.return_url(ask.redirect, ask.state, [("code", code.clone())]))
+}
+
+pub fn Server.deny(s: Server, ask: Ask) -> Reply {
+    s.send_back(ask.redirect, ask.state, Problem.new(.AccessDenied, "the request was denied"))
+}
+
+pub fn Server.token(s: Server, r: Request, fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
+    let attempt = try { s.token_attempt(r)? } catch {
+        Problem { code, why } => return refusal(r, Problem.new(code, why)),
+        StoreError { why } => fail StoreError { why: why.clone() },
+    }
+    match settle(attempt, fresh, s.life)? {
+        .Issue { tokens, .. } => tokens.reply(),
+        .Revoke { refusal: why } => (why ?? attempt.unknown()).reply(),
+        .Refuse { problem } => problem.reply(),
+    }
+}
+
+pub fn Server.revoke(s: Server, r: Request, fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
+    let attempt = try {
+        let params = Params.parse(r.body)?
+        let client = authenticate(r, params)?
+        let .Some(token) = params.get("token") else { fail Problem.new(.InvalidRequest, "token is missing") }
+        Attempt.Revoke { client: client.id.clone(), token }
+    } catch {
+        Problem { code, why } => return refusal(r, Problem.new(code, why)),
+        StoreError { why } => fail StoreError { why: why.clone() },
+    }
+    let _ = settle(attempt, fresh, s.life)?
+    Reply { status: 200, headers: [("Cache-Control", "no-store"), ("Access-Control-Allow-Origin", "*")] }
+}
+
+pub fn Server.admit(s: Server, authorization: Option<str>, needed: [str], now_s: u64) -> Admission needs { Store } fails { StoreError } {
+    let .Some(token) = bearer(authorization) else { return .Refused(s.challenge(.None, needed)) }
+    let invalid = Problem.new(.InvalidToken, "the access token is unknown, expired or revoked")
+    let .Some(id) = grant_of(token, "oat_") else { return .Refused(s.challenge(.Some(invalid), needed)) }
+    let .Some(grant) = Store.grant(id)? else { return .Refused(s.challenge(.Some(invalid), needed)) }
+    let .Some(access) = grant.admit(token, s.resource, now_s) else { return .Refused(s.challenge(.Some(invalid), needed)) }
+    if !covers(access.scopes, needed) {
+        return .Refused(s.challenge(.Some(Problem.new(.InsufficientScope, "the access token does not cover this operation")), needed))
+    }
+    .Admitted(access)
+}
+
+pub fn settle(attempt: Attempt, fresh: Fresh, life: Lifetimes) -> Verdict needs { Store } fails { StoreError } {
+    let .Some(id) = attempt.grant_id() else { return .Refuse(attempt.unknown()) }
+    for _ in 0..ATTEMPTS {
+        let .Some(grant) = Store.grant(id)? else { return .Refuse(attempt.unknown()) }
+        let verdict = grant.decide(attempt, fresh, life)
+        let next: Option<Grant> = match verdict {
+            .Refuse { .. } => return verdict.clone(),
+            .Revoke { .. } => .None,
+            .Issue { grant: changed, .. } => .Some(changed.clone()),
+        }
+        if Store.replace_grant(id, grant.version, next.clone())? { return verdict }
+    }
+    fail StoreError { why: "the grant kept changing" }
+}
+
+pub fn Tokens.reply(t: Tokens) -> Reply {
+    let body = std.json.object()
+    body.push("access_token", .Str(t.access.clone()))
+    body.push("token_type", .Str("Bearer"))
+    body.push("expires_in", std.json.Value.from_u64(t.expires_in_s))
+    body.push("refresh_token", .Str(t.refresh.clone()))
+    body.push("scope", .Str(std.text.join(t.scopes, " ")))
+    json_reply(200, body.finish())
+}
+
+priv fn Server.token_attempt(s: Server, r: Request) -> Attempt needs { Store } fails { Problem, StoreError } {
+    let params = Params.parse(r.body)?
+    let client = authenticate(r, params)?
+    let kind = params.get("grant_type") ?? ""
+    if !s.is_target(params) { fail Problem.new(.InvalidTarget, "the resource must be ${s.resource}") }
+    if kind == "authorization_code" {
+        return .Redeem {
+            client: client.id.clone()
+            code: params.get("code") ?? ""
+            redirect: params.get("redirect_uri")
+            verifier: params.get("code_verifier") ?? ""
+        }
+    }
+    if kind == "refresh_token" {
+        let scopes: Option<Vec<str>> = match params.get("scope") {
+            .Some(text) => .Some(words(text)),
+            .None => .None,
+        }
+        return .Refresh { client: client.id.clone(), token: params.get("refresh_token") ?? "", scopes }
+    }
+    fail Problem.new(.UnsupportedGrantType, "grant_type must be authorization_code or refresh_token")
+}
+
+priv fn authenticate(r: Request, params: Params) -> Client needs { Store } fails { Problem, StoreError } {
+    let basic = basic_credentials(r.authorization)?
+    let posted = params.get("client_secret")
+    if basic is .Some(_) && posted is .Some(_) { fail Problem.new(.InvalidRequest, "use one way to authenticate the client") }
+    let (id, secret) = match basic {
+        .Some((name, word)) => {
+            if (params.get("client_id") ?? name.clone()) != name { fail Problem.new(.InvalidRequest, "two different client ids were sent") }
+            let kept: Option<str> = .Some(word.clone())
+            (name.clone(), kept)
+        },
+        .None => (params.get("client_id") ?? "", posted.clone()),
+    }
+    let found = Store.client(id)?
+    let .Some(client) = found else { fail Problem.new(.InvalidClient, "this client is not registered") }
+    if !client.knows(secret) { fail Problem.new(.InvalidClient, "the client secret is missing or wrong") }
+    client
+}
+
+priv fn basic_credentials(header: Option<str>) -> Option<(str, str)> fails { Problem } {
+    let .Some(text) = header else { return .None }
+    let .Some(raw) = after_scheme(text, "basic ") else { return .None }
+    let bad = Problem.new(.InvalidClient, "the Basic credentials cannot be read")
+    let decoded = try { std.text.from_utf8(std.enc.base64_decode_vec(raw, .Standard)?)? } catch { std.Malformed { .. } => fail bad }
+    let colon = decoded.find(":") ?? 0
+    if colon == 0 { fail bad }
+    let id: str = ""
+    let secret: str = ""
+    try {
+        std.enc.push_percent_decode_form(mut id, decoded[..colon])?
+        std.enc.push_percent_decode_form(mut secret, decoded[colon + 1..])?
+    } catch { std.Malformed { .. } => fail bad }
+    .Some((id, secret))
+}
+
+priv fn bearer(header: Option<str>) -> Option<str> {
+    let .Some(text) = header else { return .None }
+    after_scheme(text, "bearer ")
+}
+
+priv fn after_scheme(text: str, scheme: str) -> Option<str> {
+    if text.len() <= scheme.len() { return .None }
+    for i in 0..scheme.len() {
+        let b = text.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != scheme.byte(i) { return .None }
+    }
+    .Some(text[scheme.len()..].trim())
+}
+
+priv fn host_of(url: str) -> Option<str> {
+    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return .None }
+    .Some(parsed.host.clone())
+}
+
+priv fn refusal(r: Request, p: Problem) -> Reply {
+    let reply = p.reply()
+    if p.code is .InvalidClient && r.authorization is .Some(_) {
+        reply.headers.push(("WWW-Authenticate", "Basic realm=\"oauth\""))
+    }
+    reply
+}
+
+priv fn Server.challenge(s: Server, problem: Option<Problem>, needed: [str]) -> Reply {
+    let line: str = "Bearer resource_metadata=\"${s.origin_of(s.resource)}${s.resource_metadata_path()}\""
+    if needed.len() > 0 {
+        let scopes: Vec<str> = []
+        for scope in needed { scopes.push(scope.clone()) }
+        line.push(", scope=\"${std.text.join(scopes, " ")}\"")
+    }
+    let reply = match problem {
+        .Some(p) => {
+            line.push(", error=\"${p.code.name()}\", error_description=\"${p.why}\"")
+            p.reply()
+        },
+        .None => Problem.new(.InvalidToken, "an access token is required").reply(),
+    }
+    reply.headers.push(("WWW-Authenticate", line))
+    reply.headers.push(("Access-Control-Expose-Headers", "WWW-Authenticate"))
+    reply
+}
+
+priv fn Server.is_target(s: Server, params: Params) -> bool {
+    for wanted in params.all("resource") {
+        if resource_form(wanted) != resource_form(s.resource) { return false }
+    }
+    true
+}
+
+priv fn Server.send_back(s: Server, redirect: str, state: str, p: Problem) -> Reply {
+    redirect_reply(s.return_url(redirect, state, [("error", p.code.name()), ("error_description", p.why.clone())]))
+}
+
+priv fn Server.return_url(s: Server, redirect: str, state: str, fields: Vec<(str, str)>) -> str {
+    let url = redirect.clone()
+    for (key, value) in fields { url = with_field(url, key, value) }
+    if state.len() > 0 { url = with_field(url, "state", state) }
+    with_field(url, "iss", s.issuer)
+}
+
+priv fn Server.endpoint(s: Server, path: str) -> str { "${without_slash(s.issuer)}$path" }
+
+priv fn Server.origin_of(s: Server, url: str) -> str { split_origin(url).0 }
+
+priv fn Server.room(s: Server, now_s: u64) -> Room {
+    let after = if now_s > s.life.unapproved_client_s { now_s - s.life.unapproved_client_s } else { 0 }
+    Room { unapproved: s.unapproved_clients, made_after_s: after }
+}
+
+priv fn only(r: Request, method: str, reply: Reply) -> Reply {
+    if r.method == method || (method == "GET" && r.method == "HEAD") { return reply.clone() }
+    let headers: Vec<(str, str)> = [("Allow", "$method, OPTIONS"), ("Access-Control-Allow-Origin", "*")]
+    if r.method != "OPTIONS" { return Reply { status: 405, headers } }
+    headers.push(("Access-Control-Allow-Methods", method.clone()))
+    headers.push(("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version"))
+    headers.push(("Access-Control-Max-Age", "86400"))
+    Reply { status: 204, headers }
+}
+
+priv fn with_field(url: str, key: str, value: str) -> str {
+    let out: str = ""
+    std.url.push_with_query(mut out, url, key, value)
+    out
+}
+
+priv fn well_known(name: str, url: str) -> str { "/.well-known/$name${without_slash(split_origin(url).1)}" }
+
+priv fn split_origin(url: str) -> (str, str) {
+    let scheme = url.find("://") ?? 0
+    if scheme == 0 { return (url.clone(), "") }
+    let slash = url.find_from("/", scheme + 3) ?? url.len()
+    (url[..slash].clone(), url[slash..].clone())
+}
+
+priv fn without_slash(text: str) -> str {
+    if text.ends_with("/") { text[..text.len() - 1].clone() } else { text.clone() }
+}
+
+priv fn resource_form(url: str) -> str {
+    let shown = try { std.url.parse(url)?.text.clone() } catch { std.Malformed { .. } => url.clone() }
+    without_slash(shown)
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.split(" ") { if word.len() > 0 && !out.contains(word) { out.push(word.clone()) } }
+    out
+}

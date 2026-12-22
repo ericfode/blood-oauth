@@ -1,0 +1,271 @@
+namespace oauth.protocol_tests
+
+priv const RESOURCE: str = "https://api.example.test/mcp"
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+priv const LAST_S: u64 = 7
+priv const MOST_ISSUED: u64 = 3
+
+@derive(Copy, Eq)
+priv enum Bug { None, BlindWrite, ForgiveReplay, AcceptOldRefresh, ReusableCode, CachedAccess, IgnoreExpiry, SkipVerifier, WatchRefresh }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Try { Code, StolenCode, Refresh { which: u64 }, ForeignRefresh, Revoke }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Tick, Start { slot: u64, attempt: Try }, Finish { slot: u64 } }
+
+@derive(Eq, Ord, Hash)
+priv struct Work { priv attempt: Try, priv seen: Option<oauth.Grant>, priv at_s: u64, priv replay: bool }
+
+@derive(Eq, Ord, Hash)
+priv struct Issued { priv tokens: oauth.Tokens, priv at_s: u64 }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    priv now_s: u64
+    priv grant: Option<oauth.Grant>
+    priv cached: Option<oauth.Grant>
+    priv work: Vec<Option<Work>>
+    priv issued: Vec<Issued>
+    priv spent: Vec<(u64, u64)>
+    priv spent_twice: bool
+    priv replay_ignored: bool
+    priv served_late: bool
+    priv served_thief: bool
+}
+
+priv struct Protocol { priv bug: Bug, priv offer: oauth.Grant, priv code: str }
+
+priv fn life() -> oauth.Lifetimes { oauth.Lifetimes { code_s: 2, access_s: 2, refresh_s: 3, retry_s: 1 } }
+
+priv fn fresh(now_s: u64, mark: u8) -> oauth.Fresh { oauth.Fresh.new(now_s, [mark; 32]) }
+
+priv fn protocol(bug: Bug) -> Protocol {
+    let client = oauth.Client {
+        id: "app"
+        name: "App"
+        redirects: ["https://app.example.test/cb"]
+        auth: .None
+        secret_hash: .None
+        source: .Registered
+        made_s: 0
+        approved: true
+    }
+    let offer = oauth.Offer {
+        client
+        subject: "ada"
+        resource: RESOURCE
+        scopes: ["read"]
+        redirect: "https://app.example.test/cb"
+        redirect_named: false
+        challenge: oauth.challenge_of(VERIFIER) ?? ""
+    }
+    let (grant, code) = oauth.Grant.offer(offer, fresh(1, 200), life())
+    Protocol { bug, offer: grant, code }
+}
+
+priv fn credential(s: World, t: Try) -> Option<u64> {
+    match t {
+        .Code | .StolenCode => .Some(0),
+        .Refresh { which } => .Some(which + 1),
+        .ForeignRefresh => .Some(s.issued.len()),
+        .Revoke => .None,
+    }
+}
+
+priv fn presented(m: Protocol, s: World, t: Try) -> oauth.Attempt {
+    let last = s.issued.len()
+    match t {
+        .Code => .Redeem { client: "app", code: m.code.clone(), redirect: .None, verifier: VERIFIER },
+        .StolenCode => {
+            let guess: str = if m.bug is .SkipVerifier { VERIFIER } else { "guess-guess-guess-guess-guess-guess-guess-guess" }
+            .Redeem { client: "app", code: m.code.clone(), redirect: .None, verifier: guess }
+        },
+        .Refresh { which } => {
+            let shown = if m.bug is .AcceptOldRefresh { last - 1 } else { which }
+            .Refresh { client: "app", token: s.issued[shown].tokens.refresh.clone(), scopes: .None }
+        },
+        .ForeignRefresh => .Refresh { client: "other", token: s.issued[last - 1].tokens.refresh.clone(), scopes: .None },
+        .Revoke => .Revoke { client: "app", token: s.issued[last - 1].tokens.refresh.clone() },
+    }
+}
+
+priv fn is_replay(s: World, t: Try, at_s: u64) -> bool {
+    let .Some(which) = credential(s, t) else { return false }
+    for (used, when_s) in s.spent {
+        if used == which && (which == 0 || at_s > when_s + life().retry_s) { return true }
+    }
+    false
+}
+
+priv fn read(s: World, t: Try, at_s: u64) -> Work {
+    Work { attempt: t, seen: s.grant.clone(), at_s, replay: is_replay(s, t, at_s) }
+}
+
+impl verify.Named<Act> for Protocol {
+    fn action_name(m: Protocol, a: Act) -> str {
+        match a {
+            .Tick => "tick",
+            .Start { slot, attempt } => {
+                let what: str = match attempt {
+                    .Code => "code",
+                    .StolenCode => "stolen_code",
+                    .Refresh { which } => "refresh_$which",
+                    .ForeignRefresh => "foreign_refresh",
+                    .Revoke => "revoke",
+                }
+                "start_${slot}_$what"
+            },
+            .Finish { slot } => "finish_$slot",
+        }
+    }
+}
+
+impl verify.Model<World, Act> for Protocol {
+    fn init(m: Protocol, mut out: Vec<World>) {
+        out.push(World {
+            now_s: 1
+            grant: .Some(m.offer.clone())
+            cached: .None
+            work: [.None, .None]
+            issued: []
+            spent: []
+            spent_twice: false
+            replay_ignored: false
+            served_late: false
+            served_thief: false
+        })
+    }
+
+    fn actions(m: Protocol, s: World, mut out: Vec<Act>) {
+        if s.now_s < LAST_S { out.push(.Tick) }
+        for slot in 0..s.work.len() {
+            if s.work[slot] is .Some(_) {
+                out.push(.Finish { slot })
+                continue
+            }
+            out.push(.Start { slot, attempt: .Code })
+            out.push(.Start { slot, attempt: .StolenCode })
+            for which in 0..s.issued.len() { out.push(.Start { slot, attempt: .Refresh { which } }) }
+            if s.issued.len() > 0 {
+                out.push(.Start { slot, attempt: .ForeignRefresh })
+                out.push(.Start { slot, attempt: .Revoke })
+            }
+        }
+    }
+
+    fn step(m: Protocol, s: World, a: Act) -> Option<World> {
+        let n = s.clone()
+        match a {
+            .Tick => {
+                n.now_s = s.now_s + 1
+                .Some(n)
+            },
+            .Start { slot, attempt } => {
+                if s.issued.len() >= MOST_ISSUED { return .None }
+                n.work[slot] = .Some(read(s, attempt, s.now_s))
+                .Some(n)
+            },
+            .Finish { slot } => finish(m, s, slot),
+        }
+    }
+
+    fn check(m: Protocol, s: World, mut out: Vec<verify.FailureId>) {
+        if s.spent_twice { out.push(verify.FailureId.invariant("single_use", .Custom("spent_twice"))) }
+        if s.replay_ignored { out.push(verify.FailureId.invariant("replay_revokes", .Custom("ignored"))) }
+        if s.served_late { out.push(verify.FailureId.invariant("expiry", .Custom("served_late"))) }
+        if s.served_thief { out.push(verify.FailureId.invariant("proof_of_possession", .Custom("served_thief"))) }
+        if m.bug is .WatchRefresh && s.issued.len() == MOST_ISSUED { out.push(verify.FailureId.invariant("watch", .Custom("reached"))) }
+        let judged = if m.bug is .CachedAccess { s.cached.clone() } else { s.grant.clone() }
+        for i in 0..s.issued.len() {
+            if judged is .Some(grant) && grant.admit(s.issued[i].tokens.access, RESOURCE, s.now_s) is .Some(_) {
+                let newest = i + 1 == s.issued.len()
+                let in_time = s.now_s < s.issued[i].at_s + life().access_s
+                if !newest || !in_time || s.grant is .None { out.push(verify.FailureId.invariant("access", .Custom("dead_token_admitted"))) }
+            }
+        }
+        if s.grant is .Some(grant) {
+            for (used, _) in s.spent {
+                let again: Try = if used == 0 { .Code } else { .Refresh { which: used - 1 } }
+                if judge(m, s, grant, again, s.now_s, 9) is .Issue { .. } { out.push(verify.FailureId.invariant("single_use", .Custom("would_serve_again"))) }
+            }
+        }
+    }
+}
+
+priv fn judge(m: Protocol, s: World, grant: oauth.Grant, t: Try, at_s: u64, mark: u8) -> oauth.Verdict {
+    let attempt = presented(m, s, t)
+    let clock_s = if m.bug is .IgnoreExpiry { 1 } else { at_s }
+    if m.bug is .ReusableCode && t is .Code {
+        let kept = m.offer.clone()
+        kept.version = grant.version
+        return kept.decide(attempt, fresh(clock_s, mark), life())
+    }
+    grant.decide(attempt, fresh(clock_s, mark), life())
+}
+
+priv fn finish(m: Protocol, s: World, slot: u64) -> Option<World> {
+    let n = s.clone()
+    let .Some(work) = s.work[slot] else { return .None }
+    n.work[slot] = .None
+    let .Some(seen) = work.seen else { return .Some(n) }
+    let mark = (seen.version * 2 + slot).to_u8()
+    let verdict = judge(m, s, seen, work.attempt, work.at_s, mark)
+    let next: Option<oauth.Grant> = match verdict {
+        .Refuse { .. } => {
+            if work.replay && s.grant is .Some(_) { n.replay_ignored = true }
+            return .Some(n)
+        },
+        .Revoke { refusal } => {
+            if m.bug is .ForgiveReplay && refusal is .Some(_) {
+                if work.replay { n.replay_ignored = true }
+                return .Some(n)
+            }
+            .None
+        },
+        .Issue { grant, .. } => .Some(grant.clone()),
+    }
+    let current = match s.grant { .Some(g) => g.version, .None => 0 }
+    if m.bug is .BlindWrite {
+        n.grant = next.clone()
+    } else {
+        let shelf = oauth.Shelf.new()
+        if s.grant is .Some(g) { let _ = shelf.add_grant(g.clone()) }
+        if !shelf.replace_grant(seen.id, seen.version, next.clone()) {
+            n.work[slot] = .Some(read(s, work.attempt, work.at_s))
+            return .Some(n)
+        }
+        n.grant = shelf.grant(seen.id)
+        assert current == seen.version
+    }
+    if m.bug is .CachedAccess && next is .Some(_) { n.cached = next.clone() }
+    if verdict is .Issue { tokens, .. } {
+        let which = credential(s, work.attempt) ?? 0
+        for (used, _) in s.spent { if used == which { n.spent_twice = true } }
+        n.spent.push((which, work.at_s))
+        if work.attempt is .StolenCode | .ForeignRefresh { n.served_thief = true }
+        let good_until_s = if which == 0 { 1 + life().code_s } else { s.issued[which - 1].at_s + life().refresh_s }
+        if work.at_s >= good_until_s { n.served_late = true }
+        n.issued.push(Issued { tokens: tokens.clone(), at_s: work.at_s })
+    }
+    .Some(n)
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> {
+    let spec = verify.spec<Protocol, World, Act>(protocol(bug))
+    spec.try_explore(.{ name: "oauth" }).verdict
+}
+
+test "a used code or an old refresh token never gives access, for any interleaving of two requests" {
+    explored(.None).assert_proved()
+}
+
+test "the model does reach a second refresh" {
+    assert explored(.WatchRefresh) is .Violated { .. }
+}
+
+test "each unsafe shortcut is caught" {
+    for bug in [Bug.BlindWrite, Bug.ForgiveReplay, Bug.AcceptOldRefresh, Bug.ReusableCode, Bug.CachedAccess, Bug.IgnoreExpiry, Bug.SkipVerifier] {
+        assert explored(bug) is .Violated { .. }
+    }
+}

@@ -1,2 +1,45 @@
 # blood-oauth
-OAuth 2.1 authorization server for Blood
+
+An OAuth 2.1 authorization server for [Blood](https://github.com/anomalyco/blood), with the sign-in rules of the Model Context Protocol (2026-07-28). Written for Blood 0.0.19.
+
+```sh
+blood pkg add github:ericfode/blood-oauth@v0.1.0 --path pkg/oauth
+```
+
+`oauth` has `caps: []`. It decides and replies. The caller supplies storage (`oauth.Store`), the time and 32 random bytes for each request.
+
+```blood
+let server = oauth.Server {
+    issuer: "https://auth.example.test"
+    resource: "https://auth.example.test/mcp"
+    name: "Example"
+    scopes: ["read", "write"]
+    default_scopes: ["read"]
+}
+let fresh = oauth.Fresh.new(now_s, seed)
+let reply = server.handle(oauth.Request { method, path, query, authorization, body }, fresh)?
+```
+
+| Call | Does |
+| --- | --- |
+| `server.handle(request, fresh)` | metadata, `/register`, `/token` and `/revoke`; `.None` for any other path |
+| `server.authorize(query, now_s)` | checks `/authorize`: `.Consent(ask)`, `.Fetch(document)`, `.Show(problem)` or `.Return(reply)` |
+| `server.learn(document, body, max_age_s, now_s)` | keeps a client metadata document that the caller fetched after `.Fetch`; then call `authorize` again |
+| `server.approve(ask, subject, scopes, fresh)`, `server.deny(ask)` | the person's answer, as a redirect |
+| `server.admit(authorization, needed_scopes, now_s)` | checks an access token: `.Admitted(access)` or `.Refused(reply)` |
+| `oauth.store_faults(mark)` | checks a `Store` implementation; an empty list means it keeps the contract |
+
+## What the caller does
+
+- **Storage.** Implement the seven operations of `oauth.Store`. `replace_grant` must compare the version and write in one step. `Client` and `Grant` encode to JSON, and secrets are stored only as SHA-256 hashes. `oauth.Store.Memory` is for tests. Call `forget` now and then.
+- **Consent page.** Sign the person in, protect the form against forged requests, and show `client_name` and `redirect_host`. Warn when `only_this_computer` is true. Put `ask.fields` in the form and call `authorize` on them again before `approve`.
+- **Failures.** On `StoreError`, log it and send `oauth.unavailable()`.
+- **HTTPS** in front of every address.
+
+## Grants
+
+One sign-in is one grant. A code, its access token and its refresh token carry the grant's id. Each refresh replaces both tokens. A used code, or an old refresh token after `life.retry_s`, removes the grant. `protocol_tests.blood` proves this over the real decisions for two competing requests, and shows that seven unsafe variants fail.
+
+Not supported: `private_key_jwt`, redirect addresses with an app's own scheme, and more than one resource for each server.
+
+Blood's cryptography has not been audited.
