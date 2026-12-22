@@ -1,0 +1,10 @@
+Package {
+    name: "oauth_example"
+    version: "0.1.0"
+    entry: "oauth_example.main"
+    deps: [
+        Dep { name: "oauth", caps: [] }
+        Dep { name: "oauth_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
