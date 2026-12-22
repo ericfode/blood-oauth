@@ -1,0 +1,340 @@
+namespace oauth.server_tests
+
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+priv const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+priv const CALLBACK: str = "https://app.example.test/cb?kept=1"
+priv const DOCUMENT: str = "https://app.example.test/client.json"
+
+priv fn server() -> oauth.Server {
+    oauth.Server {
+        issuer: "https://auth.example.test"
+        resource: "https://api.example.test/public/mcp"
+        name: "Example"
+        scopes: ["read", "write"]
+        default_scopes: ["read"]
+    }
+}
+
+priv fn fresh(now_s: u64, mark: u8) -> oauth.Fresh { oauth.Fresh.new(now_s, [mark; 32]) }
+
+priv fn post(path: str, body: str) -> oauth.Request { oauth.Request { method: "POST", path: path.clone(), body: body.clone() } }
+
+priv fn field(reply: oauth.Reply, name: str) -> str {
+    let value = try { std.json.Value.parse(reply.body)? } catch { std.json.Bad { .. } => return "not json" }
+    let .Some(found) = value.get_view(name) else { return "" }
+    found.as_str() ?? found.encode()
+}
+
+priv fn sent(reply: oauth.Reply, name: str) -> str {
+    let url = try { std.url.parse(reply.header("Location") ?? "")? } catch { std.Malformed { .. } => return "no location" }
+    try { std.url.query_param(url.query ?? "", name)? } catch { NotFound {} => "missing", std.Malformed { .. } => "malformed" }
+}
+
+priv fn encoded(fields: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for (key, value) in fields {
+        if out.len() > 0 { out.push("&") }
+        std.url.push_query(mut out, key, value)
+    }
+    out
+}
+
+priv fn asking(client: str, changes: Vec<(str, str)>) -> str {
+    let fields: Vec<(str, str)> = [
+        ("client_id", client.clone()),
+        ("redirect_uri", CALLBACK),
+        ("response_type", "code"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("scope", "read write"),
+        ("state", "a b&c"),
+        ("resource", "https://API.example.test/public/mcp/"),
+    ]
+    for (key, value) in changes {
+        fields.retain { f => f.0 != key }
+        fields.push((key.clone(), value.clone()))
+    }
+    encoded(fields)
+}
+
+priv fn registered(s: oauth.Server, method: str, mark: u8) -> (str, str) needs { oauth.Store } fails { oauth.StoreError } {
+    let body = "{\"client_name\":\"App\",\"redirect_uris\":[\"$CALLBACK\"],\"token_endpoint_auth_method\":\"$method\"}"
+    let reply = s.handle(post("/register", body), fresh(100, mark))? ?? oauth.unavailable()
+    (field(reply, "client_id"), field(reply, "client_secret"))
+}
+
+priv fn code_for(s: oauth.Server, client: str, now_s: u64, mark: u8) -> str needs { oauth.Store } fails { oauth.StoreError } {
+    let .Consent { ask } = s.authorize(asking(client, []), now_s)? else { return "no consent" }
+    sent(s.approve(ask, "ada", ["read", "write"], fresh(now_s, mark))?, "code")
+}
+
+priv fn redeem(s: oauth.Server, client: str, code: str, now_s: u64, mark: u8) -> oauth.Reply needs { oauth.Store } fails { oauth.StoreError } {
+    let body = encoded([("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", code.clone()), ("redirect_uri", CALLBACK), ("code_verifier", VERIFIER)])
+    s.handle(post("/token", body), fresh(now_s, mark))? ?? oauth.unavailable()
+}
+
+priv fn refresh(s: oauth.Server, client: str, token: str, now_s: u64, mark: u8) -> oauth.Reply needs { oauth.Store } fails { oauth.StoreError } {
+    let body = encoded([("grant_type", "refresh_token"), ("client_id", client.clone()), ("refresh_token", token.clone())])
+    s.handle(post("/token", body), fresh(now_s, mark))? ?? oauth.unavailable()
+}
+
+priv fn admitted(s: oauth.Server, token: str, needed: Vec<str>, now_s: u64) -> u16 needs { oauth.Store } fails { oauth.StoreError } {
+    match s.admit(.Some("Bearer $token"), needed, now_s)? {
+        .Admitted { .. } => 200,
+        .Refused { reply } => reply.status,
+    }
+}
+
+test "the PKCE example of RFC 7636 gives its published challenge" {
+    assert oauth.challenge_of(VERIFIER) == Option.Some(CHALLENGE)
+    assert oauth.challenge_of("too-short") is .None
+    assert !oauth.is_challenge("$CHALLENGE=")
+}
+
+test "the metadata addresses follow RFC 8414 and RFC 9728 path insertion" {
+    let s = server()
+    s.issuer = "https://example.com/issuer1"
+    s.resource = "https://resource.example.com/resource1"
+    assert s.metadata_path() == "/.well-known/oauth-authorization-server/issuer1"
+    assert s.resource_metadata_path() == "/.well-known/oauth-protected-resource/resource1"
+    assert field(s.metadata(), "issuer") == "https://example.com/issuer1"
+    assert field(s.metadata(), "code_challenge_methods_supported") == "[\"S256\"]"
+    assert field(s.metadata(), "authorization_response_iss_parameter_supported") == "true"
+    assert field(s.resource_metadata(), "authorization_servers") == "[\"https://example.com/issuer1\"]"
+}
+
+test "a client registers, is approved, gets tokens, refreshes and revokes" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, secret) = registered(s, "none", 1)?
+        assert client.starts_with("oci_") && secret == ""
+        let .Consent { ask } = s.authorize(asking(client, []), 110)? else { fail oauth.StoreError { why: "no consent" } }
+        assert ask.client_name == "App" && ask.redirect_host == "app.example.test" && !ask.only_this_computer
+        let sent_back = s.approve(ask, "ada", ["read", "write", "admin"], fresh(110, 2))?
+        assert sent_back.status == 303
+        assert sent(sent_back, "state") == "a b&c" && sent(sent_back, "kept") == "1" && sent(sent_back, "iss") == "https://auth.example.test"
+        let first = redeem(s, client, sent(sent_back, "code"), 120, 3)?
+        assert first.status == 200 && field(first, "scope") == "read write" && field(first, "token_type") == "Bearer"
+        assert admitted(s, field(first, "access_token"), ["write"], 121)? == 200
+        assert admitted(s, field(first, "access_token"), ["read"], 120 + 3_600)? == 401
+        let second = refresh(s, client, field(first, "refresh_token"), 200, 4)?
+        assert second.status == 200
+        assert admitted(s, field(first, "access_token"), ["read"], 201)? == 401
+        assert admitted(s, field(second, "access_token"), ["read"], 201)? == 200
+        let body = encoded([("client_id", client.clone()), ("token", field(second, "refresh_token"))])
+        let gone = s.handle(post("/revoke", body), fresh(202, 5))? ?? oauth.unavailable()
+        assert gone.status == 200
+        assert admitted(s, field(second, "access_token"), ["read"], 203)? == 401
+        assert refresh(s, client, field(second, "refresh_token"), 203, 6)?.status == 400
+    }
+}
+
+test "a replayed code and a late old refresh token end the grant" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "none", 1)?
+        let code = code_for(s, client, 110, 2)?
+        let first = redeem(s, client, code, 111, 3)?
+        assert redeem(s, client, code, 112, 4)?.status == 400
+        assert admitted(s, field(first, "access_token"), [], 113)? == 401
+        let one = redeem(s, client, code_for(s, client, 120, 5)?, 121, 6)?
+        let two = refresh(s, client, field(one, "refresh_token"), 130, 7)?
+        assert refresh(s, client, field(one, "refresh_token"), 190, 8)?.status == 400
+        assert admitted(s, field(two, "access_token"), [], 191)? == 200
+        assert refresh(s, client, field(one, "refresh_token"), 191, 9)?.status == 400
+        assert admitted(s, field(two, "access_token"), [], 192)? == 401
+    }
+}
+
+test "a made-up token with a real grant id does not end the grant" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "none", 1)?
+        let first = redeem(s, client, code_for(s, client, 110, 2)?, 111, 3)?
+        let id = oauth.grant_of(field(first, "refresh_token"), "ort_") ?? ""
+        assert refresh(s, client, "ort_$id.made.up", 112, 4)?.status == 400
+        assert redeem(s, client, "oac_$id.made-up", 112, 5)?.status == 400
+        assert admitted(s, field(first, "access_token"), [], 113)? == 200
+    }
+}
+
+test "a wrong verifier, redirect address or client burns the code" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "none", 1)?
+        let (other, _) = registered(s, "none", 9)?
+        let wrong: Vec<(str, str)> = [("code_verifier", "x"), ("redirect_uri", "https://app.example.test/other"), ("client_id", other)]
+        let mark: u8 = 10
+        for (key, value) in wrong {
+            let code = code_for(s, client, 110, mark)?
+            let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", code.clone()), ("redirect_uri", CALLBACK), ("code_verifier", VERIFIER)]
+            fields.retain { f => f.0 != key }
+            fields.push((key.clone(), value.clone()))
+            let reply = s.handle(post("/token", encoded(fields)), fresh(111, mark + 1))? ?? oauth.unavailable()
+            assert reply.status == 400 && field(reply, "error") == "invalid_grant"
+            assert redeem(s, client, code, 112, mark + 2)?.status == 400
+            mark += 3
+        }
+    }
+}
+
+test "a client with a secret must show it, in one way only" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, secret) = registered(s, "client_secret_basic", 1)?
+        let body = "grant_type=refresh_token&refresh_token=x"
+        let basic = std.enc.base64_str("$client:$secret", .Standard)
+        let wrong = std.enc.base64_str("$client:nope", .Standard)
+        let known = s.token(oauth.Request { authorization: .Some("basic $basic"), ..post("/token", body) }, fresh(110, 2))?
+        assert field(known, "error") == "invalid_grant"
+        let unknown = s.token(oauth.Request { authorization: .Some("Basic $wrong"), ..post("/token", body) }, fresh(110, 3))?
+        assert unknown.status == 401 && unknown.header("www-authenticate") is .Some(_)
+        let twice = s.token(oauth.Request { authorization: .Some("Basic $basic"), ..post("/token", "$body&client_secret=$secret") }, fresh(110, 4))?
+        assert field(twice, "error") == "invalid_request"
+        let bare = s.token(post("/token", "$body&client_id=$client"), fresh(110, 5))?
+        assert field(bare, "error") == "invalid_client"
+        let odd = s.token(oauth.Request { authorization: .Some("Basié é"), ..post("/token", body) }, fresh(110, 6))?
+        assert odd.status == 401
+    }
+}
+
+test "an authorization request with a fault never redirects to an unregistered address" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "none", 1)?
+        assert s.authorize(asking("nobody", []), 110)? is .Show { .. }
+        for uri in ["https://evil.example.test/cb", "https://app.example.test/cb", "https://app.example.test/cb?kept=1&x=2", "https://app.example.test\\@evil.example.test/cb"] {
+            assert s.authorize(asking(client, [("redirect_uri", uri.clone())]), 110)? is .Show { .. }
+        }
+        assert s.authorize("${asking(client, [])}&client_id=x", 110)? is .Show { .. }
+        let faults: Vec<(str, str, str)> = [
+            ("response_type", "token", "unsupported_response_type"),
+            ("code_challenge_method", "plain", "invalid_request"),
+            ("code_challenge", "", "invalid_request"),
+            ("scope", "read admin", "invalid_scope"),
+            ("resource", "https://other.example.test/mcp", "invalid_target"),
+        ]
+        for (key, value, error) in faults {
+            let .Return { reply } = s.authorize(asking(client, [(key.clone(), value.clone())]), 110)? else { fail oauth.StoreError { why: key.clone() } }
+            assert sent(reply, "error") == error && sent(reply, "state") == "a b&c" && sent(reply, "iss") == s.issuer
+        }
+    }
+}
+
+test "a client metadata document is fetched, checked, kept and refreshed" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let body = "{\"client_id\":\"$DOCUMENT\",\"client_name\":\"Doc\",\"redirect_uris\":[\"http://127.0.0.1/cb\",\"$CALLBACK\"]}"
+        let .Fetch { document } = s.authorize(asking(DOCUMENT, []), 110)? else { fail oauth.StoreError { why: "no fetch" } }
+        assert document == DOCUMENT
+        assert s.learn(document, body.replace("client.json", "other.json"), .None, 110)? is .Some(_)
+        assert s.learn(document, body.replace("\"Doc\"", "\"Doc\",\"client_secret\":\"x\""), .None, 110)? is .Some(_)
+        assert s.learn(document, body, .Some(120), 110)? is .None
+        assert s.authorize(asking(DOCUMENT, []), 229)? is .Consent { .. }
+        assert s.authorize(asking(DOCUMENT, [("redirect_uri", "http://127.0.0.1:51234/cb")]), 111)? is .Consent { .. }
+        assert s.authorize(asking(DOCUMENT, []), 230)? is .Fetch { .. }
+        for id in ["http://app.example.test/c.json", "https://app.example.test", "https://app.example.test/", "https://u@app.example.test/c", "https://app.example.test/a/../c", "https://app.example.test/c#f"] {
+            assert !oauth.Client.is_document_id(id)
+        }
+    }
+}
+
+test "redirect addresses are https, or http on this computer" {
+    for good in ["https://a.example.test/cb", "http://localhost:1/cb", "http://127.0.0.1/cb", "http://[::1]:9/cb"] { assert oauth.is_redirect_allowed(good) }
+    for bad in ["http://a.example.test/cb", "javascript:alert(1)", "https://a.example.test/cb#x", "https://u:p@a.example.test/cb", "https://", "http://localhost.evil.test/cb", "https://a.example.test/ b", "", "data:text/html,x"] {
+        assert !oauth.is_redirect_allowed(bad)
+    }
+}
+
+test "a flood of registrations never pushes out an approved client" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        s.unapproved_clients = 3
+        let (client, _) = registered(s, "none", 1)?
+        let _ = code_for(s, client, 110, 2)?
+        let (early, _) = registered(s, "none", 3)?
+        for mark in 10..20 { let _ = registered(s, "none", mark.to_u8())? }
+        assert oauth.Store.client(client)? is .Some(_)
+        assert oauth.Store.client(early)? is .None
+    }
+}
+
+test "the challenge tells a client where to sign in and which scope it needs" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let .Refused { reply } = s.admit(.None, ["write"], 110)? else { fail oauth.StoreError { why: "admitted" } }
+        assert reply.status == 401
+        let line = reply.header("www-authenticate") ?? ""
+        assert line == "Bearer resource_metadata=\"https://api.example.test/.well-known/oauth-protected-resource/public/mcp\", scope=\"write\""
+        let (client, _) = registered(s, "none", 1)?
+        let .Consent { ask } = s.authorize(asking(client, []), 110)? else { fail oauth.StoreError { why: "no consent" } }
+        let code = sent(s.approve(ask, "ada", ["read"], fresh(110, 2))?, "code")
+        let token = field(redeem(s, client, code, 111, 3)?, "access_token")
+        assert admitted(s, token, ["write"], 112)? == 403
+        s.resource = "https://api.example.test/another"
+        assert admitted(s, token, ["read"], 112)? == 401
+    }
+}
+
+test "paths and methods" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        assert s.handle(oauth.Request { method: "GET", path: "/elsewhere" }, fresh(1, 1))? is .None
+        assert (s.handle(oauth.Request { method: "GET", path: "/token" }, fresh(1, 1))? ?? oauth.unavailable()).status == 405
+        assert (s.handle(oauth.Request { method: "OPTIONS", path: "/token" }, fresh(1, 1))? ?? oauth.unavailable()).status == 204
+        assert (s.handle(oauth.Request { method: "GET", path: "/.well-known/oauth-protected-resource/public/mcp" }, fresh(1, 1))? ?? oauth.unavailable()).status == 200
+        s.registration = false
+        assert s.handle(post("/register", "{}"), fresh(1, 1))? is .None
+    }
+}
+
+priv fn counter(n: u64) -> Shared<Mutex<u64>> { Shared.new_mutex<u64>(n) }
+
+priv layer Contended(rival: oauth.Grant, times: u64): oauth.Store needs { oauth.Store } {
+    let left: Shared<Mutex<u64>> = counter(times)
+    fn replace_grant(id: str, version: u64, move next: Option<oauth.Grant>) -> bool fails { oauth.StoreError } {
+        let interfere = left.with_mutex { mut n =>
+            let go = n > 0
+            if go { n -= 1 }
+            go
+        }
+        if interfere {
+            let changed = rival.clone()
+            changed.version = version + 1
+            let _ = oauth.Store.replace_grant(id, version, .Some(changed))?
+        }
+        oauth.Store.replace_grant(id, version, next)?
+    }
+    ..
+}
+
+test "a write that another request overtook is decided again" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "none", 1)?
+        let code = code_for(s, client, 110, 2)?
+        let id = oauth.grant_of(code, "oac_") ?? ""
+        let .Some(offered) = oauth.Store.grant(id)? else { fail oauth.StoreError { why: "no grant" } }
+        provide { Contended(offered, 3) } { assert redeem(s, client, code, 111, 3)?.status == 200 }
+        let again = code_for(s, client, 120, 4)?
+        let next = oauth.grant_of(again, "oac_") ?? ""
+        let .Some(waiting) = oauth.Store.grant(next)? else { fail oauth.StoreError { why: "no grant" } }
+        provide { Contended(waiting, 100) } {
+            let gave_up = try redeem(s, client, again, 121, 5)
+            assert gave_up.is_err()
+        }
+    }
+}
+
+test "a grant survives being written down as JSON" {
+    provide { oauth.Store.Memory } {
+        let s = server()
+        let (client, _) = registered(s, "client_secret_post", 1)?
+        let code = code_for(s, client, 110, 2)?
+        let .Some(grant) = oauth.Store.grant(oauth.grant_of(code, "oac_") ?? "")? else { fail oauth.StoreError { why: "no grant" } }
+        assert std.json.decode<oauth.Grant>(std.json.encode<oauth.Grant>(grant))? == grant
+        assert !std.json.encode<oauth.Grant>(grant).contains(code)
+        let .Some(kept) = oauth.Store.client(client)? else { fail oauth.StoreError { why: "no client" } }
+        assert std.json.decode<oauth.Client>(std.json.encode<oauth.Client>(kept))? == kept
+    }
+}

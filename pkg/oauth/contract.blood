@@ -1,0 +1,48 @@
+namespace oauth
+
+pub fn store_faults(mark: str) -> Vec<str> needs { Store } fails { StoreError } {
+    let faults: Vec<str> = []
+    let room = Room { unapproved: 1_000_000 }
+    let client = Client {
+        id: "$mark-client"
+        name: "Contract"
+        redirects: ["https://contract.example.test/cb"]
+        auth: .Basic
+        secret_hash: .Some("hash")
+        source: .Registered
+        made_s: 10
+        approved: false
+    }
+    if Store.client(client.id)? is .Some(_) { faults.push("the mark was used before") }
+    Store.save_client(client.clone(), room)?
+    if Store.client(client.id)? != Option.Some(client.clone()) { faults.push("a saved client reads back different") }
+    Store.approve_client(client.id)?
+    Store.save_client(client.clone(), room)?
+    let kept = Store.client(client.id)?
+    let approved = match kept { .Some(c) => c.approved, .None => false }
+    if !approved { faults.push("saving a client again forgets its approval") }
+    let offer = Offer {
+        client
+        subject: "contract"
+        resource: "https://contract.example.test"
+        scopes: ["read"]
+        redirect: "https://contract.example.test/cb"
+        redirect_named: true
+        challenge: ""
+    }
+    let (grant, _) = Grant.offer(offer, Fresh.new(10, std.crypto.sha256(mark)), Lifetimes {})
+    let id = grant.id.clone()
+    if !Store.add_grant(grant.clone())? { faults.push("a new grant is refused") }
+    if Store.add_grant(grant.clone())? { faults.push("a second grant with the same id is accepted") }
+    if Store.grant(id)? != Option.Some(grant.clone()) { faults.push("a grant reads back different") }
+    let next = grant.clone()
+    next.version = grant.version + 1
+    if !Store.replace_grant(id, grant.version, .Some(next.clone()))? { faults.push("a current version cannot be replaced") }
+    if Store.replace_grant(id, grant.version, .Some(grant.clone()))? { faults.push("an old version replaces a newer one") }
+    if Store.replace_grant(id, grant.version, .None)? { faults.push("an old version removes a newer one") }
+    if Store.grant(id)? != Option.Some(next.clone()) { faults.push("a refused write changed the grant") }
+    if !Store.replace_grant(id, next.version, .None)? { faults.push("a current version cannot be removed") }
+    if Store.grant(id)? is .Some(_) { faults.push("a removed grant can still be read") }
+    if Store.replace_grant(id, next.version, .Some(next.clone()))? { faults.push("a removed grant comes back") }
+    faults
+}

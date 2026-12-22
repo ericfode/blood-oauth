@@ -1,0 +1,30 @@
+namespace oauth.contract_tests
+
+priv layer Blind: oauth.Store needs { oauth.Store } {
+    fn replace_grant(id: str, version: u64, move next: Option<oauth.Grant>) -> bool fails { oauth.StoreError } {
+        let current = match oauth.Store.grant(id)? { .Some(g) => g.version, .None => version }
+        oauth.Store.replace_grant(id, current, next)?
+    }
+    ..
+}
+
+test "the store in memory keeps the storage contract" {
+    provide { oauth.Store.Memory } { assert oauth.store_faults("one")? == [] }
+}
+
+test "a store that ignores versions breaks the storage contract" {
+    provide { oauth.Store.Memory } {
+        provide { Blind } { assert oauth.store_faults("one")?.contains("an old version replaces a newer one") }
+    }
+}
+
+test "forgetting drops only grants that nothing can use" {
+    let shelf = oauth.Shelf.new()
+    let client = oauth.Client { id: "a", name: "A", redirects: [], auth: .None, secret_hash: .None, source: .Registered, made_s: 1, approved: true }
+    let offer = oauth.Offer { client, subject: "ada", resource: "r", scopes: [], redirect: "", redirect_named: false, challenge: "" }
+    let (grant, _) = oauth.Grant.offer(offer, oauth.Fresh.new(10, [1; 32]), oauth.Lifetimes { code_s: 5 })
+    assert shelf.add_grant(grant.clone())
+    assert shelf.forget(14) == 0
+    assert shelf.forget(15) == 1
+    assert shelf.grant(grant.id) is .None
+}
