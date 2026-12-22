@@ -1,0 +1,76 @@
+namespace oauth_http.tests
+
+priv const DOCUMENT: str = "https://client.example.test/oauth.json"
+priv const BODY: str = "{\"client_id\":\"https://client.example.test/oauth.json\",\"client_name\":\"Desk\",\"redirect_uris\":[\"http://127.0.0.1/back\"],\"token_endpoint_auth_method\":\"none\"}"
+priv const QUERY: str = "response_type=code&client_id=https%3A%2F%2Fclient.example.test%2Foauth.json&redirect_uri=http%3A%2F%2F127.0.0.1%3A4000%2Fback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=s&resource=https%3A%2F%2Fauth.example.test%2Fmcp"
+
+test "a client known by its document reaches consent after one fetch" {
+    provide { oauth.Store.Memory, std.sys.Clock.Fixed, http.Client.Stub(answering(200, BODY)) } {
+        let .Consent { ask } = oauth_http.authorize(server(), QUERY)? else { assert false; return }
+        assert ask.client_name == "Desk"
+        assert ask.only_this_computer
+        assert http.ClientStubCtrl.request_count() == 1
+        let .Consent { .. } = oauth_http.authorize(server(), QUERY)? else { assert false; return }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a document that is missing, moved, broken or unreachable gives no consent" {
+    for (status, body) in [(404u16, BODY), (302u16, BODY), (201u16, BODY), (200u16, "{}"), (200u16, "no json")] {
+        provide { oauth.Store.Memory, std.sys.Clock.Fixed, http.Client.Stub(answering(status, body)) } {
+            assert oauth_http.authorize(server(), QUERY)? is .Show { .. }
+        }
+    }
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, matcher(), http.RequestError.Insecure))
+    provide { oauth.Store.Memory, std.sys.Clock.Fixed, http.Client.Stub(config) } {
+        assert oauth_http.authorize(server(), QUERY)? is .Show { .. }
+    }
+}
+
+test "a document over the limit is refused" {
+    let long = " ".repeat(oauth_http.DOCUMENT_BYTES + 1)
+    provide { http.Client.Stub(answering(200, long)) } {
+        let refused = try { oauth_http.fetch_document(DOCUMENT)?; false } catch { oauth_http.FetchError { .. } => true }
+        assert refused
+    }
+}
+
+test "cache lines become an age" {
+    assert oauth_http.max_age_of(.None) == .None
+    assert oauth_http.max_age_of(.Some("public")) == .None
+    assert oauth_http.max_age_of(.Some("public, Max-Age=300")) == .Some(300)
+    assert oauth_http.max_age_of(.Some("max-age=300, no-store")) == .Some(0)
+    assert oauth_http.max_age_of(.Some("max-age=soon")) == .Some(0)
+}
+
+test "a reply keeps its status, type, headers and body" {
+    let reply = oauth.Problem.new(.InvalidGrant, "used").reply()
+    let sent = oauth_http.response_of(reply)
+    assert sent.status == 400
+    assert sent.content_type == "application/json"
+    assert sent.headers.contains("Cache-Control: no-store")
+    assert sent.body is .Text(_)
+    assert oauth_http.response_of(oauth.Reply { status: 204 }).body is .Empty
+}
+
+test "each request gets the current second and its own seed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert oauth_http.fresh()?.now_s == oauth_http.now_s()
+    }
+}
+
+priv fn server() -> oauth.Server {
+    oauth.Server {
+        issuer: "https://auth.example.test"
+        resource: "https://auth.example.test/mcp"
+        name: "Example"
+        scopes: ["read"]
+        default_scopes: ["read"]
+    }
+}
+
+priv fn matcher() -> http.StubMatch { http.StubMatch.Exact { path: "/oauth.json" } }
+
+priv fn answering(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, matcher(), status, body))
+}

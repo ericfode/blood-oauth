@@ -1,0 +1,78 @@
+namespace oauth_example
+
+layer Example(server: oauth.Server): http.App needs { oauth.Store, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*path", 0)?
+        b.add(.Post, "/*path", 1)?
+        b.add(.Options, "/*path", 2)?
+    }
+
+    fn handle(mut r: http.Request) -> http.Response {
+        if http.unmatched_response(r) is .Some(refusal) { return refusal }
+        let .Some(request) = oauth_http.request_of(r) else { return http.Response.status(400) }
+        let reply = try { answer(server, request)? } catch {
+            oauth.StoreError { why } => { std.sys.Stdio.eprintln(why); oauth.unavailable() },
+            errno => { std.sys.Stdio.eprintln("no random bytes: $errno"); oauth.unavailable() },
+        }
+        oauth_http.response_of(reply)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let port = try { std.num.parse_u16(std.sys.Env.arg(0) ?? "8080")? } catch {
+        std.Malformed { .. } => return usage(),
+        std.Overflow { .. } => return usage(),
+    }
+    let issuer = "http://127.0.0.1:$port"
+    let server = oauth.Server {
+        issuer: issuer.clone()
+        resource: "$issuer/mcp"
+        name: "Example"
+        scopes: ["read", "write"]
+        default_scopes: ["read"]
+        life: oauth.Lifetimes { retry_s: 0 }
+    }
+    provide { http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(http.ClientFetchConfig.default()), oauth.Store.Memory, Example(server) } {
+        try { http.serve(port)?; 0 } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("the example cannot listen on port $port: $kind")
+                1
+            },
+            conflict => {
+                std.sys.Stdio.eprintln("the example's routes clash: $conflict")
+                1
+            },
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: oauth_example [port]")
+    2
+}
+
+priv fn answer(server: oauth.Server, r: oauth.Request) -> oauth.Reply
+    needs { oauth.Store, http.Client, std.sys.Clock, std.sys.Random }
+    fails { oauth.StoreError, std.os.Errno }
+{
+    if r.path == server.authorize_path { return consent(server, r.query)? }
+    if r.path == "/mcp" {
+        return match server.admit(r.authorization, ["read"], oauth_http.now_s())? {
+            .Refused { reply } => reply,
+            .Admitted { access } => oauth.Reply { status: 200, body: "${access.subject}: ${std.text.join(access.scopes, " ")}" },
+        }
+    }
+    server.handle(r, oauth_http.fresh()?)? ?? oauth.Reply { status: 404 }
+}
+
+priv fn consent(server: oauth.Server, query: str) -> oauth.Reply
+    needs { oauth.Store, http.Client, std.sys.Clock, std.sys.Random }
+    fails { oauth.StoreError, std.os.Errno }
+{
+    match oauth_http.authorize(server, query)? {
+        .Consent { ask } => server.approve(ask, "example person", ask.scopes, oauth_http.fresh()?)?,
+        .Fetch { .. } => oauth.unavailable(),
+        .Show { problem } => problem.reply(),
+        .Return { reply } => reply,
+    }
+}

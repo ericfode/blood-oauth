@@ -3,8 +3,11 @@
 An OAuth 2.1 authorization server for [Blood](https://github.com/anomalyco/blood), with the sign-in rules of the Model Context Protocol (2026-07-28). Written for Blood 0.0.19.
 
 ```sh
-blood pkg add github:ericfode/blood-oauth@v0.1.0 --path pkg/oauth
+blood pkg add github:ericfode/blood-oauth@<full commit> --path pkg/oauth
+blood pkg add github:ericfode/blood-oauth@<full commit> --path pkg/oauth_http
 ```
+
+There are no tags. Pin a commit of `main`.
 
 `oauth` has `caps: []`. It decides and replies. The caller supplies storage (`oauth.Store`), the time and 32 random bytes for each request.
 
@@ -29,6 +32,16 @@ let reply = server.handle(oauth.Request { method, path, query, authorization, bo
 | `server.admit(authorization, needed_scopes, now_s)` | checks an access token: `.Admitted(access)` or `.Refused(reply)` |
 | `oauth.store_faults(mark)` | checks a `Store` implementation; an empty list means it keeps the contract |
 
+`oauth_http` joins it to Blood's `http` package and holds the capabilities.
+
+| Call | Does |
+| --- | --- |
+| `oauth_http.request_of(request)`, `oauth_http.response_of(reply)` | convert between `http` and `oauth` |
+| `oauth_http.fresh()` | the clock and 32 random bytes |
+| `oauth_http.authorize(server, query)` | `server.authorize`, and it fetches the client's metadata document when one is needed |
+
+Provide `http.ClientFetch(http.ClientFetchConfig.default())` for the fetch. It follows no redirects and refuses plain HTTP and private addresses. `oauth_example` is a complete server that approves everybody, for tests only.
+
 ## What the caller does
 
 - **Storage.** Implement the seven operations of `oauth.Store`. `replace_grant` must compare the version and write in one step. `Client` and `Grant` encode to JSON, and secrets are stored only as SHA-256 hashes. `oauth.Store.Memory` is for tests. Call `forget` now and then.
@@ -39,6 +52,8 @@ let reply = server.handle(oauth.Request { method, path, query, authorization, bo
 ## Grants
 
 One sign-in is one grant. A code, its access token and its refresh token carry the grant's id. Each refresh replaces both tokens. A used code, or an old refresh token after `life.retry_s`, removes the grant. `protocol_tests.blood` proves this over the real decisions for two competing requests, and shows that seven unsafe variants fail.
+
+`./gate.sh` runs the tests. `./conformance.sh` starts the example server and drives it with the MCP TypeScript SDK and `oauth4webapi` over HTTP. It needs Node.
 
 Not supported: `private_key_jwt`, redirect addresses with an app's own scheme, and more than one resource for each server.
 

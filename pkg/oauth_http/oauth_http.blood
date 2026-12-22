@@ -1,0 +1,82 @@
+namespace oauth_http
+
+pub struct Document {
+    pub body: str
+    pub max_age_s: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct FetchError { pub why: str }
+
+pub const DOCUMENT_BYTES: u64 = 20_000
+
+pub fn authorize(server: oauth.Server, query: str) -> oauth.AuthorizeStep needs { oauth.Store, http.Client, std.sys.Clock } fails { oauth.StoreError } {
+    let first = server.authorize(query, now_s())?
+    let .Fetch { document } = first else { return first }
+    let fetched = try { fetch_document(document)? } catch {
+        FetchError { why } => return .Show { problem: oauth.Problem.new(.InvalidClient, why) },
+    }
+    if server.learn(document, fetched.body, fetched.max_age_s, now_s())? is .Some(problem) {
+        return .Show { problem }
+    }
+    match server.authorize(query, now_s())? {
+        .Fetch { .. } => .Show { problem: oauth.Problem.new(.TemporarilyUnavailable, "the client was not kept, try again") },
+        step => step,
+    }
+}
+
+pub fn fetch_document(url: str) -> Document needs { http.Client } fails { FetchError } {
+    let timeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 3_000 }
+    let response = try {
+        let request = http.ClientRequest.get(url).with_header("Accept", "application/json")?
+        http.Client.execute(request.with_timeout(timeout).with_max_response_bytes(DOCUMENT_BYTES))?
+    } catch {
+        _ => fail FetchError { why: "the client's metadata document cannot be fetched" },
+    }
+    if response.status != 200 { fail FetchError { why: "the client's metadata document is not there" } }
+    let body = try { std.bytes.to_str(response.body)? } catch {
+        _ => fail FetchError { why: "the client's metadata document is not text" },
+    }
+    Document { body, max_age_s: max_age_of(response.header("Cache-Control")) }
+}
+
+pub fn fresh() -> oauth.Fresh needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    oauth.Fresh.new(now_s(), seed)
+}
+
+pub fn now_s() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn request_of(r: http.Request) -> Option<oauth.Request> {
+    let parts = try { (text(r.path())?, text(r.query())?, text(r.body_bytes())?) } catch { std.Malformed { .. } => return .None }
+    let (path, query, body) = parts
+    .Some(oauth.Request { method: r.method().name(), path, query, authorization: r.header("Authorization"), body })
+}
+
+pub fn response_of(reply: oauth.Reply) -> http.Response {
+    let out = if reply.body.len() == 0 { http.Response.empty(reply.status) } else { http.Response.text(reply.status, reply.body.clone()) }
+    for (name, value) in reply.headers {
+        out = if std.text.eq_ignore_ascii_case(name, "Content-Type") { out.with_content_type(value) } else { out.with_added_header(name, value) }
+    }
+    out
+}
+
+pub fn max_age_of(cache_control: Option<str>) -> Option<u64> {
+    let .Some(line) = cache_control else { return .None }
+    let age: Option<u64> = .None
+    for part in line.split(",") {
+        let word = std.text.ascii_lower_str(part.trim())
+        if word == "no-store" || word == "no-cache" { return .Some(0) }
+        if word.starts_with("max-age=") {
+            age = try { Option.Some(std.num.parse_u64(word.strip_prefix("max-age=") ?? "")?) } catch {
+                std.Malformed { .. } => .Some(0),
+                std.Overflow { .. } => .None,
+            }
+        }
+    }
+    age
+}
+
+priv fn text(bytes: [u8]) -> str fails { std.Malformed } { std.bytes.to_str(bytes)? }
