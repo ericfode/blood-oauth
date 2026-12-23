@@ -1,7 +1,21 @@
 namespace oauth
 
-@derive(Copy, Eq, Ord, Hash, Show, std.Json)
-pub enum ClientAuth { None, Basic, Post }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Name, std.FromName)
+pub enum ClientAuth {
+    None
+    @std.Name(text: "client_secret_basic")
+    Basic
+    @std.Name(text: "client_secret_post")
+    Post
+}
+
+@derive(Copy, Eq, Show, std.Name, std.FromName, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum GrantType { AuthorizationCode, RefreshToken }
+
+@derive(Copy, Eq, Show, std.Name, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum ResponseType { Code }
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum ClientSource {
@@ -26,6 +40,21 @@ pub struct Registration {
     pub secret: Option<str>
 }
 
+@derive(std.Json)
+priv struct RegistrationBody {
+    client_id: str
+    client_id_issued_at: u64
+    @std.Json(omit_empty: true)
+    client_secret: Option<str>
+    @std.Json(omit_empty: true)
+    client_secret_expires_at: Option<u64>
+    client_name: str
+    redirect_uris: Vec<str>
+    grant_types: Vec<GrantType>
+    response_types: Vec<ResponseType>
+    token_endpoint_auth_method: str
+}
+
 pub const NAME_LIMIT: u64 = 100
 pub const REDIRECT_LIMIT: u64 = 10
 pub const URL_LIMIT: u64 = 2_000
@@ -35,15 +64,10 @@ pub fn Client.register(body: str, fresh: Fresh) -> Registration fails { Problem 
     let auth: ClientAuth = match text_field(meta, "token_endpoint_auth_method")? {
         .None => .Basic,
         .Some(method) => {
-            if method == "none" {
-                .None
-            } else if method == "client_secret_basic" {
-                .Basic
-            } else if method == "client_secret_post" {
-                .Post
-            } else {
+            let .Some(known) = ClientAuth.from_name(method) else {
                 fail Problem.new(.InvalidClientMetadata, "token_endpoint_auth_method must be none, client_secret_basic or client_secret_post")
             }
+            known
         },
     }
     let redirects = usable_redirects(meta)?
@@ -130,23 +154,17 @@ pub fn Client.redirect(c: Client, given: Option<str>) -> Option<str> {
 }
 
 pub fn Client.reply(r: Registration) -> Reply {
-    let body = std.json.object()
-    body.push("client_id", .Str(r.client.id.clone()))
-    body.push("client_id_issued_at", std.json.Value.from_u64(r.client.made_s))
-    if r.secret is .Some(secret) {
-        body.push("client_secret", .Str(secret.clone()))
-        body.push("client_secret_expires_at", std.json.Value.from_u64(0))
-    }
-    body.push("client_name", .Str(r.client.name.clone()))
-    body.push("redirect_uris", json_words(r.client.redirects))
-    body.push("grant_types", json_words(["authorization_code", "refresh_token"]))
-    body.push("response_types", json_words(["code"]))
-    body.push("token_endpoint_auth_method", .Str(r.client.auth.name()))
-    json_reply(201, body.finish())
-}
-
-pub fn ClientAuth.name(a: ClientAuth) -> str {
-    match a { .None => "none", .Basic => "client_secret_basic", .Post => "client_secret_post" }
+    json_reply(201, RegistrationBody {
+        client_id: r.client.id.clone()
+        client_id_issued_at: r.client.made_s
+        client_secret: r.secret.clone()
+        client_secret_expires_at: if r.secret is .Some(_) { .Some(0) } else { .None }
+        client_name: r.client.name.clone()
+        redirect_uris: r.client.redirects.clone()
+        grant_types: [.AuthorizationCode, .RefreshToken]
+        response_types: [.Code]
+        token_endpoint_auth_method: r.client.auth.name()
+    })
 }
 
 pub fn is_redirect_allowed(uri: str) -> bool {
@@ -215,9 +233,9 @@ priv fn usable_redirects(meta: std.json.Value) -> Vec<str> fails { Problem } {
 }
 
 priv fn check_grant_types(meta: std.json.Value) fails { Problem } {
-    let grants = words_field(meta, "grant_types") ?? ["authorization_code"]
-    let responses = words_field(meta, "response_types") ?? ["code"]
-    if !grants.contains("authorization_code") || !responses.contains("code") {
+    let grants = words_field(meta, "grant_types") ?? [GrantType.AuthorizationCode.name()]
+    let responses = words_field(meta, "response_types") ?? [ResponseType.Code.name()]
+    if !grants.contains(GrantType.AuthorizationCode.name()) || !responses.contains(ResponseType.Code.name()) {
         fail Problem.new(.InvalidClientMetadata, "the client must use the authorization code flow")
     }
 }
