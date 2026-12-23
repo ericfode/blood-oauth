@@ -1,0 +1,20 @@
+namespace oauth
+
+priv fn example() -> Server {
+    Server { issuer: "https://a.example", resource: "https://a.example/mcp", name: "Example", scopes: ["read", "write"], default_scopes: ["read"] }
+}
+
+test "the server metadata keeps its bytes" {
+    assert example().metadata().body == "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/authorize\",\"token_endpoint\":\"https://a.example/token\",\"registration_endpoint\":\"https://a.example/register\",\"revocation_endpoint\":\"https://a.example/revoke\",\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\",\"client_secret_post\"],\"revocation_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\",\"client_secret_post\"],\"scopes_supported\":[\"read\",\"write\"],\"authorization_response_iss_parameter_supported\":true,\"client_id_metadata_document_supported\":true}"
+}
+
+test "a token reply keeps its bytes" {
+    let tokens = Tokens { access: "a", refresh: "r", expires_in_s: 3_600, scopes: ["read", "write"] }
+    assert tokens.reply().body == "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"r\",\"scope\":\"read write\"}"
+}
+
+test "a registration reply keeps its bytes" {
+    let fresh = Fresh.new(5, [7u8; 32])
+    let made = try { Client.register("{\"redirect_uris\":[\"https://c.example/cb\"],\"client_name\":\"N\"}", fresh)? } catch { Problem {..} => { assert false; return () } }
+    assert Client.reply(made).body == "{\"client_id\":\"oci_40qMwDkjH7zcfYyYbZ3AfA\",\"client_id_issued_at\":5,\"client_secret\":\"ocs_TYBAUEhHodZH6dSI5IqHA_hfFNP6pLV4ig8ZpGgSq_E\",\"client_secret_expires_at\":0,\"client_name\":\"N\",\"redirect_uris\":[\"https://c.example/cb\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"client_secret_basic\"}"
+}

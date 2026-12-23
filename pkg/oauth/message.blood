@@ -16,7 +16,8 @@ pub struct Reply {
     pub body: str = ""
 }
 
-@derive(Copy, Eq, Ord, Hash, Show)
+@derive(Copy, Eq, Ord, Hash, Show, std.Name, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Code {
     InvalidRequest
     InvalidClient
@@ -41,6 +42,12 @@ pub struct Problem {
 
 pub struct Params { priv fields: Vec<(str, str)> }
 
+@derive(std.Json)
+priv struct ErrorBody {
+    error: Code
+    error_description: str
+}
+
 pub const MAX_BODY: u64 = 20_000
 
 pub fn Reply.header(r: Reply, name: str) -> Option<str> {
@@ -48,24 +55,6 @@ pub fn Reply.header(r: Reply, name: str) -> Option<str> {
         if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.clone()) }
     }
     .None
-}
-
-pub fn Code.name(c: Code) -> str {
-    match c {
-        .InvalidRequest => "invalid_request",
-        .InvalidClient => "invalid_client",
-        .InvalidGrant => "invalid_grant",
-        .InvalidScope => "invalid_scope",
-        .InvalidTarget => "invalid_target",
-        .InvalidToken => "invalid_token",
-        .InvalidRedirectUri => "invalid_redirect_uri",
-        .InvalidClientMetadata => "invalid_client_metadata",
-        .InsufficientScope => "insufficient_scope",
-        .AccessDenied => "access_denied",
-        .UnsupportedGrantType => "unsupported_grant_type",
-        .UnsupportedResponseType => "unsupported_response_type",
-        .TemporarilyUnavailable => "temporarily_unavailable",
-    }
 }
 
 pub fn Problem.new(code: Code, why: str) -> Problem { Problem { code, why: why.clone() } }
@@ -77,10 +66,7 @@ pub fn Problem.reply(p: Problem) -> Reply {
         .TemporarilyUnavailable => 503,
         _ => 400,
     }
-    let body = std.json.object()
-    body.push("error", .Str(p.code.name()))
-    body.push("error_description", .Str(p.why.clone()))
-    json_reply(status, body.finish())
+    json_reply(status, ErrorBody { error: p.code, error_description: p.why.clone() })
 }
 
 pub fn unavailable() -> Reply {
@@ -116,14 +102,10 @@ pub fn Params.get(p: Params, name: str) -> Option<str> {
 }
 
 pub fn Params.all(p: Params, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for (key, value) in p.fields {
-        if key == name { out.push(value.clone()) }
-    }
-    out
+    [value.clone() for (key, value) in p.fields if key == name]
 }
 
-priv fn json_reply(status: u16, body: std.json.Value) -> Reply {
+priv fn json_reply<T: std.Json>(status: u16, body: T) -> Reply {
     Reply {
         status
         headers: [
@@ -131,7 +113,7 @@ priv fn json_reply(status: u16, body: std.json.Value) -> Reply {
             ("Cache-Control", "no-store"),
             ("Access-Control-Allow-Origin", "*"),
         ]
-        body: body.encode()
+        body: std.json.encode(body)
     }
 }
 
@@ -140,10 +122,4 @@ priv fn redirect_reply(location: str) -> Reply {
         status: 303
         headers: [("Location", location.clone()), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer")]
     }
-}
-
-priv fn json_words(words: [str]) -> std.json.Value {
-    let items = std.buf.new<std.json.Value>()
-    for word in words { items.push(.Str(word.clone())) }
-    .List(items)
 }

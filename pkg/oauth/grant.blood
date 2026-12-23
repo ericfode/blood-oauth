@@ -89,9 +89,7 @@ pub struct Offer {
 }
 
 pub fn Fresh.new(now_s: u64, seed: [u8; 32]) -> Fresh {
-    let kept: Vec<u8> = []
-    for b in seed { kept.push(b) }
-    Fresh { now_s, seed: kept }
+    Fresh { now_s, seed: [b for b in seed] }
 }
 
 pub fn Grant.offer(o: Offer, fresh: Fresh, life: Lifetimes) -> (Grant, str) {
@@ -269,12 +267,7 @@ priv fn family_of(token: str) -> Option<str> {
 }
 
 pub fn covers(have: [str], want: [str]) -> bool {
-    for w in want {
-        let found = false
-        for h in have { if h == w { found = true } }
-        if !found { return false }
-    }
-    true
+    want.all { w => have.any { h => h == w } }
 }
 
 priv fn fresh_secret(f: Fresh, label: str) -> str {

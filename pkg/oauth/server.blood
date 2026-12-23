@@ -42,6 +42,43 @@ pub enum Admission {
     Refused { reply: Reply }
 }
 
+@derive(std.Json)
+priv struct ResourceMetadata {
+    resource: str
+    authorization_servers: Vec<str>
+    scopes_supported: Vec<str>
+    bearer_methods_supported: Vec<str>
+    resource_name: str
+}
+
+@derive(std.Json)
+priv struct ServerMetadata {
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    @std.Json(omit_empty: true)
+    registration_endpoint: Option<str>
+    revocation_endpoint: str
+    response_types_supported: Vec<ResponseType>
+    response_modes_supported: Vec<str>
+    grant_types_supported: Vec<GrantType>
+    code_challenge_methods_supported: Vec<str>
+    token_endpoint_auth_methods_supported: Vec<str>
+    revocation_endpoint_auth_methods_supported: Vec<str>
+    scopes_supported: Vec<str>
+    authorization_response_iss_parameter_supported: bool
+    client_id_metadata_document_supported: bool
+}
+
+@derive(std.Json)
+priv struct TokenBody {
+    access_token: str
+    token_type: str
+    expires_in: u64
+    refresh_token: str
+    scope: str
+}
+
 priv const ATTEMPTS: u64 = 8
 
 pub fn Server.handle(s: Server, r: Request, fresh: Fresh) -> Option<Reply> needs { Store } fails { StoreError } {
@@ -62,33 +99,33 @@ pub fn Server.metadata_path(s: Server) -> str { well_known("oauth-authorization-
 pub fn Server.resource_metadata_path(s: Server) -> str { well_known("oauth-protected-resource", s.resource) }
 
 pub fn Server.resource_metadata(s: Server) -> Reply {
-    let body = std.json.object()
-    body.push("resource", .Str(s.resource.clone()))
-    body.push("authorization_servers", json_words([s.issuer.clone()]))
-    body.push("scopes_supported", json_words(s.scopes))
-    body.push("bearer_methods_supported", json_words(["header"]))
-    body.push("resource_name", .Str(s.name.clone()))
-    json_reply(200, body.finish())
+    json_reply(200, ResourceMetadata {
+        resource: s.resource.clone()
+        authorization_servers: [s.issuer.clone()]
+        scopes_supported: s.scopes.clone()
+        bearer_methods_supported: ["header"]
+        resource_name: s.name.clone()
+    })
 }
 
 pub fn Server.metadata(s: Server) -> Reply {
-    let methods: Vec<str> = ["none", "client_secret_basic", "client_secret_post"]
-    let body = std.json.object()
-    body.push("issuer", .Str(s.issuer.clone()))
-    body.push("authorization_endpoint", .Str(s.endpoint(s.authorize_path)))
-    body.push("token_endpoint", .Str(s.endpoint(s.token_path)))
-    if s.registration { body.push("registration_endpoint", .Str(s.endpoint(s.register_path))) }
-    body.push("revocation_endpoint", .Str(s.endpoint(s.revoke_path)))
-    body.push("response_types_supported", json_words(["code"]))
-    body.push("response_modes_supported", json_words(["query"]))
-    body.push("grant_types_supported", json_words(["authorization_code", "refresh_token"]))
-    body.push("code_challenge_methods_supported", json_words(["S256"]))
-    body.push("token_endpoint_auth_methods_supported", json_words(methods))
-    body.push("revocation_endpoint_auth_methods_supported", json_words(methods))
-    body.push("scopes_supported", json_words(s.scopes))
-    body.push("authorization_response_iss_parameter_supported", .Bool(true))
-    body.push("client_id_metadata_document_supported", .Bool(s.documents))
-    json_reply(200, body.finish())
+    let methods: [ClientAuth; 3] = [.None, .Basic, .Post]
+    json_reply(200, ServerMetadata {
+        issuer: s.issuer.clone()
+        authorization_endpoint: s.endpoint(s.authorize_path)
+        token_endpoint: s.endpoint(s.token_path)
+        registration_endpoint: if s.registration { .Some(s.endpoint(s.register_path)) } else { .None }
+        revocation_endpoint: s.endpoint(s.revoke_path)
+        response_types_supported: [.Code]
+        response_modes_supported: ["query"]
+        grant_types_supported: [.AuthorizationCode, .RefreshToken]
+        code_challenge_methods_supported: ["S256"]
+        token_endpoint_auth_methods_supported: [m.name() for m in methods]
+        revocation_endpoint_auth_methods_supported: [m.name() for m in methods]
+        scopes_supported: s.scopes.clone()
+        authorization_response_iss_parameter_supported: true
+        client_id_metadata_document_supported: s.documents
+    })
 }
 
 pub fn Server.register(s: Server, body: str, fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
@@ -121,7 +158,7 @@ pub fn Server.authorize(s: Server, query: str, now_s: u64) -> AuthorizeStep need
         return .Show(Problem.new(.InvalidRedirectUri, "this redirect address is not registered for the client"))
     }
     let state = params.get("state") ?? ""
-    if (params.get("response_type") ?? "") != "code" {
+    if (params.get("response_type") ?? "") != ResponseType.Code.name() {
         return .Return(s.send_back(redirect, state, Problem.new(.UnsupportedResponseType, "response_type must be code")))
     }
     let challenge = params.get("code_challenge") ?? ""
@@ -136,11 +173,7 @@ pub fn Server.authorize(s: Server, query: str, now_s: u64) -> AuthorizeStep need
     if !covers(s.scopes, scopes) {
         return .Return(s.send_back(redirect, state, Problem.new(.InvalidScope, "the supported scopes are ${std.text.join(s.scopes, " ")}")))
     }
-    let local = true
-    for uri in client.redirects {
-        if host_of(uri) is .Some(host) && is_loopback(host) { continue }
-        local = false
-    }
+    let local = client.redirects.all { uri => host_of(uri) is .Some(host) && is_loopback(host) }
     .Consent(Ask {
         client_name: client.name.clone()
         client_id: id
@@ -157,8 +190,7 @@ pub fn Server.authorize(s: Server, query: str, now_s: u64) -> AuthorizeStep need
 }
 
 pub fn Server.approve(s: Server, ask: Ask, subject: str, scopes: [str], fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
-    let granted: Vec<str> = []
-    for scope in ask.scopes { if covers(scopes, [scope.clone()]) { granted.push(scope.clone()) } }
+    let granted = [scope.clone() for scope in ask.scopes if covers(scopes, [scope.clone()])]
     if granted.is_empty() { return s.deny(ask) }
     let offer = Offer {
         client: ask.client.clone()
@@ -182,7 +214,7 @@ pub fn Server.deny(s: Server, ask: Ask) -> Reply {
 pub fn Server.token(s: Server, r: Request, fresh: Fresh) -> Reply needs { Store } fails { StoreError } {
     let attempt = try { s.token_attempt(r)? } catch {
         Problem { code, why } => return refusal(r, Problem.new(code, why)),
-        StoreError { why } => fail StoreError { why: why.clone() },
+        _ => ?,
     }
     match settle(attempt, fresh, s.life)? {
         .Issue { tokens, .. } => tokens.reply(),
@@ -199,7 +231,7 @@ pub fn Server.revoke(s: Server, r: Request, fresh: Fresh) -> Reply needs { Store
         Attempt.Revoke { client: client.id.clone(), token }
     } catch {
         Problem { code, why } => return refusal(r, Problem.new(code, why)),
-        StoreError { why } => fail StoreError { why: why.clone() },
+        _ => ?,
     }
     let _ = settle(attempt, fresh, s.life)?
     Reply { status: 200, headers: [("Cache-Control", "no-store"), ("Access-Control-Allow-Origin", "*")] }
@@ -233,13 +265,13 @@ pub fn settle(attempt: Attempt, fresh: Fresh, life: Lifetimes) -> Verdict needs 
 }
 
 pub fn Tokens.reply(t: Tokens) -> Reply {
-    let body = std.json.object()
-    body.push("access_token", .Str(t.access.clone()))
-    body.push("token_type", .Str("Bearer"))
-    body.push("expires_in", std.json.Value.from_u64(t.expires_in_s))
-    body.push("refresh_token", .Str(t.refresh.clone()))
-    body.push("scope", .Str(std.text.join(t.scopes, " ")))
-    json_reply(200, body.finish())
+    json_reply(200, TokenBody {
+        access_token: t.access.clone()
+        token_type: "Bearer"
+        expires_in: t.expires_in_s
+        refresh_token: t.refresh.clone()
+        scope: std.text.join(t.scopes, " ")
+    })
 }
 
 priv fn Server.token_attempt(s: Server, r: Request) -> Attempt needs { Store } fails { Problem, StoreError } {
@@ -247,22 +279,24 @@ priv fn Server.token_attempt(s: Server, r: Request) -> Attempt needs { Store } f
     let client = authenticate(r, params)?
     let kind = params.get("grant_type") ?? ""
     if !s.is_target(params) { fail Problem.new(.InvalidTarget, "the resource must be ${s.resource}") }
-    if kind == "authorization_code" {
-        return .Redeem {
+    let .Some(grant_type) = GrantType.from_name(kind) else {
+        fail Problem.new(.UnsupportedGrantType, "grant_type must be authorization_code or refresh_token")
+    }
+    match grant_type {
+        .AuthorizationCode => .Redeem {
             client: client.id.clone()
             code: params.get("code") ?? ""
             redirect: params.get("redirect_uri")
             verifier: params.get("code_verifier") ?? ""
-        }
+        },
+        .RefreshToken => {
+            let scopes: Option<Vec<str>> = match params.get("scope") {
+                .Some(text) => .Some(words(text)),
+                .None => .None,
+            }
+            .Refresh { client: client.id.clone(), token: params.get("refresh_token") ?? "", scopes }
+        },
     }
-    if kind == "refresh_token" {
-        let scopes: Option<Vec<str>> = match params.get("scope") {
-            .Some(text) => .Some(words(text)),
-            .None => .None,
-        }
-        return .Refresh { client: client.id.clone(), token: params.get("refresh_token") ?? "", scopes }
-    }
-    fail Problem.new(.UnsupportedGrantType, "grant_type must be authorization_code or refresh_token")
 }
 
 priv fn authenticate(r: Request, params: Params) -> Client needs { Store } fails { Problem, StoreError } {
@@ -330,8 +364,7 @@ priv fn refusal(r: Request, p: Problem) -> Reply {
 priv fn Server.challenge(s: Server, problem: Option<Problem>, needed: [str]) -> Reply {
     let line: str = "Bearer resource_metadata=\"${s.origin_of(s.resource)}${s.resource_metadata_path()}\""
     if needed.len() > 0 {
-        let scopes: Vec<str> = []
-        for scope in needed { scopes.push(scope.clone()) }
+        let scopes = [scope.clone() for scope in needed]
         line.push(", scope=\"${std.text.join(scopes, " ")}\"")
     }
     let reply = match problem {
@@ -373,8 +406,8 @@ priv fn Server.room(s: Server, now_s: u64) -> Room {
     Room { unapproved: s.unapproved_clients, made_after_s: after }
 }
 
-priv fn only(r: Request, method: str, reply: Reply) -> Reply {
-    if r.method == method || (method == "GET" && r.method == "HEAD") { return reply.clone() }
+priv fn only(r: Request, method: str, move reply: Reply) -> Reply {
+    if r.method == method || (method == "GET" && r.method == "HEAD") { return move reply }
     let headers: Vec<(str, str)> = [("Allow", "$method, OPTIONS"), ("Access-Control-Allow-Origin", "*")]
     if r.method != "OPTIONS" { return Reply { status: 405, headers } }
     headers.push(("Access-Control-Allow-Methods", method.clone()))
