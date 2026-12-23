@@ -3,10 +3,8 @@
 An OAuth 2.1 authorization server for [Blood](https://github.com/anomalyco/blood), with the sign-in rules of the Model Context Protocol (2026-07-28). Written for Blood 0.0.19.
 
 ```sh
-blood pkg add github:ericfode/blood-oauth@<full commit> --path pkg/oauth
+blood pkg add github:ericfode/blood-oauth@v0.1.0 --path pkg/oauth
 ```
-
-There are no tags. Pin a commit of `main`.
 
 `oauth` has `caps: []`. It decides and replies. The caller supplies storage (`oauth.Store`), the time and 32 random bytes for each request.
 
@@ -43,7 +41,7 @@ Provide `http.ClientFetch(http.ClientFetchConfig.default())` for the fetch. It f
 
 ```blood
 deps: [
-    Dep { name: "oauth_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Git { url: "https://github.com/ericfode/blood-oauth.git", rev: "<full commit>", path: "pkg/oauth_http" } }
+    Dep { name: "oauth_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Git { url: "https://github.com/ericfode/blood-oauth.git", tag: "v0.1.0", path: "pkg/oauth_http" } }
 ]
 grants: [
     Grant { via: ["oauth_http", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -71,3 +69,21 @@ One sign-in is one grant. A code, its access token and its refresh token carry t
 Not supported: `private_key_jwt`, redirect addresses with an app's own scheme, and more than one resource for each server.
 
 Blood's cryptography has not been audited.
+
+## Status
+
+Early, like Blood itself. It is tested with Blood 0.0.19 and may need changes for later versions. The interface can change between tags, so pin one. No outside party has audited this code or the cryptography under it.
+
+Bug reports are welcome as issues. Include the Blood version and a small example. For a security problem, use "Report a vulnerability" on the Security tab instead.
+
+MIT license, see [LICENSE](LICENSE).
+
+Other libraries in this set:
+
+- [blood-mcp](https://github.com/ericfode/blood-mcp): Model Context Protocol servers and clients
+- [blood-passkey](https://github.com/ericfode/blood-passkey): passkey sign-in (WebAuthn)
+- [blood-pgkit](https://github.com/ericfode/blood-pgkit): PostgreSQL sessions, transactions with a known outcome, and typed rows
+- [blood-js](https://github.com/ericfode/blood-js): JavaScript and TypeScript with time and memory limits
+- [blood-workers](https://github.com/ericfode/blood-workers): work in separate processes
+- [blood-views](https://github.com/ericfode/blood-views): derived views that update only what changed
+- [blood-spacemolt](https://github.com/ericfode/blood-spacemolt): typed client and fake server for the game SpaceMolt
