@@ -1,5 +1,7 @@
 # blood-oauth
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-oauth.svg)](https://bloodpkg.org/pkg/ericfode/blood-oauth/)
+
 An OAuth 2.1 authorization server for [Blood](https://github.com/anomalyco/blood), with the sign-in rules of the Model Context Protocol (2026-07-28). Written for Blood 0.0.19.
 
 ```sh
